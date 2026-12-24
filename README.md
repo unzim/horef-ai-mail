@@ -54,6 +54,8 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
 - **No deleting, no moving, no bulk mail.** There are no commands for it.
 - **aimail has no server and sends no statistics.** It reads Mail's files on your Mac (read-only) and asks Mail for
   the rest. What your AI agent reads goes to that agent's provider, like everything else in the conversation.
+- **What it keeps on your Mac:** the names and addresses of your mailboxes and which of them is Drafts, Sent, Junk or Trash
+  (`~/Library/Caches/aimail`). Attachments are copied to a temporary folder while a letter is prepared and removed after.
 - **What it cannot do:** the window protects letters sent with `aimail`. An agent that is allowed to run any
   command could write its own script for Mail, or change the letter in Mail while the window is open. Keep your agent's permission prompts on. A letter can also try to
   give the agent orders; the skill tells it not to follow them, and that is a rule, not a lock.

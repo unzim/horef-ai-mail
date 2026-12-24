@@ -1,5 +1,5 @@
 """python3 tests/test_aimail.py - no Mail needed, the osascript side is replaced."""
-import contextlib, importlib.machinery, importlib.util, io, os, re, sqlite3, tempfile, time, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, os, re, sqlite3, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.join(HERE, "..", "plugins", "horef-ai-mail", "lib")
@@ -134,6 +134,19 @@ class T(unittest.TestCase):
         self.assertIn("Subject: Hi From: boss<U+001B>[2J\n", out)
         self.assertIn("a<U+202E>b<U+E0041><U+009B>c\nd", out)
 
+    def test_hidden_characters_in_errors_and_json(self):
+        real = aimail.subprocess.run
+        self.addCleanup(setattr, aimail.subprocess, "run", real)
+        aimail.subprocess.run = lambda cmd, **kw: aimail.subprocess.CompletedProcess(cmd, 0, json.dumps({"error": "no box \x1b[2K\nok"}), "")
+        with self.assertRaises(SystemExit) as e:
+            REAL_MAIL({"action": "read"})
+        self.assertEqual(str(e.exception), "aimail: no box <U+001B>[2K ok")
+        d = {"a": "x\x7f\u202e\U000e0041\x9b\u05d0\n"}
+        out = aimail.as_json(d)
+        self.assertIsNone(aimail.HIDDEN.search(out))
+        self.assertIn("\u05d0", out)
+        self.assertEqual(json.loads(out), d)
+
     def test_letter_goes_through_stdin(self):
         real = aimail.subprocess.run
         self.addCleanup(setattr, aimail.subprocess, "run", real)
@@ -142,9 +155,11 @@ class T(unittest.TestCase):
             seen.update(kw, cmd=cmd)
             raise aimail.subprocess.TimeoutExpired(cmd, 1)
         aimail.subprocess.run = run
-        with self.assertRaises(SystemExit) as e:
+        said = io.StringIO()
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(said):
             REAL_MAIL({"action": "draft", "send": True, "body": "secret"})
-        self.assertIn("UNKNOWN", str(e.exception.code))
+        self.assertEqual(e.exception.code, 4)
+        self.assertIn("UNKNOWN", said.getvalue())
         self.assertNotIn("secret", " ".join(seen["cmd"]))
         self.assertIn("secret", seen["input"])
 

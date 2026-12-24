@@ -33,22 +33,29 @@ EVERYWHERE = BOXES + ["role:sent", "role:drafts"]
 CACHE = os.path.expanduser("~/Library/Caches/aimail/roles.json")
 
 
+def unknown(why):
+    print(f"aimail: {why}, so it is UNKNOWN whether the letter was sent. Look in Sent, Outbox and Drafts before you try again", file=sys.stderr)
+    sys.exit(4)
+
+
 def mail(req, timeout=100):
     try:
         # through stdin: the arguments of a process are visible to every user of the Mac, and their length is limited
         r = subprocess.run(["osascript", "-l", "JavaScript", JS], input=json.dumps(req), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         if req.get("send"):
-            sys.exit(f"aimail: Mail did not answer in {timeout} s, so it is UNKNOWN whether the letter was sent. "
-                     "Look in Sent, Outbox and Drafts before you try again")
+            unknown(f"Mail did not answer in {timeout} s")
         if req.get("action") == "draft":
             sys.exit(f"aimail: Mail did not answer in {timeout} s; nothing was sent, a draft may be in Drafts")
         sys.exit(f"aimail: Mail did not answer in {timeout} s; narrow the search (--days, --from, --box)")
     if r.returncode:
-        sys.exit("aimail: " + r.stderr.strip()[:400])
+        said = one(r.stderr.strip()[:400])
+        if req.get("send"):
+            unknown(said)
+        sys.exit("aimail: " + said)
     d = json.loads(r.stdout)
     if d.get("error"):
-        sys.exit("aimail: " + d["error"])
+        sys.exit("aimail: " + one(d["error"]))
     return d
 
 
@@ -108,6 +115,14 @@ HIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\U000
 def clean(text):
     """What a letter says, for the screen: hidden characters are shown, not carried out."""
     return HIDDEN.sub(lambda m: f"<U+{ord(m[0]):04X}>", str(text).replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def as_json(d):
+    """The same characters as JSON escapes: json.dumps leaves most of them as they are."""
+    def escape(m):
+        b = m[0].encode("utf-16-be")
+        return "".join("\\u" + b[i:i + 2].hex() for i in range(0, len(b), 2))
+    return HIDDEN.sub(escape, json.dumps(d, ensure_ascii=False, indent=1))
 
 
 def one(text):
@@ -297,7 +312,7 @@ def main(argv=None):
         text += f"\n{len(d['rows'])} shown, {d['total']} matched in {f'{a.days} days' if a.days else 'all time'}"
         if d.get("noText"):
             text += f"\n{d['noText']} letters were not searched inside: their text is not downloaded to this Mac"
-        text += "".join("\nnot searched: " + e for e in d["errors"])
+        text += "".join("\nnot searched: " + one(e) for e in d["errors"])
     elif a.cmd == "thread":
         rows = need_index().thread(a.id.strip("<>"))
         if not rows:
@@ -397,7 +412,7 @@ def main(argv=None):
                    "send": "Mail refused to send. "}.get(d.get("answer"), "")
             text = f"{why}Draft saved, NOT sent. {who}"
             code = 3 if a.cmd == "send" else 0
-    print(json.dumps(d, ensure_ascii=False, indent=1) if a.json else text)
+    print(as_json(d) if a.json else text)
     if code:
         sys.exit(code)
 
