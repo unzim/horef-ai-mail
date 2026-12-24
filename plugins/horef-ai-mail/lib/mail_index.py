@@ -35,7 +35,7 @@ def open_index(root=None, roles=None):
         db.execute("select message_id_header from message_global_data limit 1")
         # every table and column the commands use: another macOS may lack some, then aimail asks Mail instead of failing halfway
         ix = Index(db, root, roles)
-        ix.rows("0 and u.summary = '' and exists (select 1 from recipients r join addresses p on p.ROWID = r.address where p.comment = '' "
+        ix.rows("m.ROWID < 0 and u.summary = '' and exists (select 1 from recipients r join addresses p on p.ROWID = r.address where r.message = 0 and p.comment = '' "
                 "and r.type = 0 and r.position = 0) and exists (select 1 from attachments x where x.name = '')")
         return ix
     except (sqlite3.Error, AttributeError, TypeError, ValueError):
@@ -52,7 +52,7 @@ class Index:
         self.key = sorted(r["url"] for r in listed)
         given = (roles(self.key) if roles else None) or {}
         said = {(acc.casefold(), n.casefold()): role for role, pairs in given.items() for acc, n in pairs}
-        told = {acc for acc, _ in said}
+        told = {(acc, role) for (acc, _), role in said.items()}
         # two mailboxes of an account with the same last name ("Drafts" and "Work/Drafts"): the role is the provider's or the upper one's
         first = {}
         for r in listed:
@@ -71,8 +71,8 @@ class Index:
             role = role or ("all" if r["id"] in everything else None)
             if not role:
                 role = NAMES.get(low)
-                if acc in told and role in ("drafts", "trash", "junk", "sent"):
-                    role = None  # Mail named this account's mailboxes: a folder that is only called "Spam" is an ordinary one
+                if (acc, role) in told and role in ("drafts", "trash", "junk", "sent"):
+                    role = None  # Mail named this account's mailbox for that: a folder that is only called "Spam" is an ordinary one
             self.boxes[r["id"]] = {"account": u.netloc, "parts": parts, "name": top, "role": role or ""}
 
     def rows(self, where="1", args=()):
@@ -350,8 +350,8 @@ def results(msg):
         server = head[0].casefold() if head else ""
         kind = "icloud" if server.endswith(".icloud.com") else "google" if server in ("mx.google.com", "google.com") else None
         if found is None:
-            # Google names its inner hops by a bare IPv6 address, often the only line above its block
-            if not kind or not by or not all(written_by(kind, b) or (kind == "google" and re.fullmatch(r"[0-9a-f]*:[0-9a-f:]+", b)) for b in by):
+            # Google names its inner hops by a bare IPv6 address made from its private 10.x network (2002:aXX:...), often the only line above its block
+            if not kind or not by or not all(written_by(kind, b) or (kind == "google" and re.fullmatch(r"2002:a[0-9a-f]{2}:[0-9a-f:]+", b)) for b in by):
                 return {}
             found = server
         elif server != found and not (kind == "icloud" and found.endswith(".icloud.com")):

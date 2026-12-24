@@ -175,6 +175,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.calls, [])
         js = text("mail.js")
         self.assertLess(js.index("nothing to reply to"), js.index("M.reply("))
+        self.assertLess(js.index("Mail named no drafts mailbox"), js.index("M.reply("))
 
     def test_one_send_and_only_after_the_window(self):
         js = text("mail.js")
@@ -276,6 +277,13 @@ class Index(unittest.TestCase):
         role = {b["name"]: b["role"] for b in i.boxes.values()}
         self.assertEqual((role["Alle"], role["Werbung"], role["Spam"]), ("all", "junk", ""))
 
+    def test_half_an_answer_about_roles(self):
+        self.letter("Drafts", "d@x"); self.letter()
+        self.db.commit()
+        i = aimail.mail_index.open_index(self.root, roles=lambda key: {"inbox": [["ACC", "INBOX"]]})
+        self.addCleanup(i.db.close)
+        self.assertEqual([x["id"] for x in i.search("hello")["rows"]], ["a@x"])
+
     def test_newest_mail_folder(self):
         for v in ("V9", "V10", "V11", "Vx"):
             os.makedirs(os.path.join(self.root, "Mail", v, "MailData"))
@@ -339,7 +347,7 @@ class Index(unittest.TestCase):
         inner = "Received: from a by p00-icloudmta-smtpin-us-west-1a-100-percent-5 (Postfix) with ESMTPS\r\n"
         for head, verdict in ((HOP + icloud, "no warning signs"), (HOP + inner + icloud, "no warning signs"), (GOOGLE + google, "no warning signs"),
                               ("Received: from a by mx.google.com with ESMTPS\r\n" + google, "no warning signs"),
-                              (icloud, "caution"), (google, "caution"), (foreign + icloud, "caution"), (foreign + google, "caution"),
+                              (icloud, "caution"), (google, "caution"), ("Received: by 2001:db8::1 with SMTP id a1\r\n" + google, "caution"), (foreign + icloud, "caution"), (foreign + google, "caution"),
                               (GOOGLE + foreign + google, "caution"), (GOOGLE + icloud, "caution"),
                               ("Received: from by.google.com by mail.google.com.evil.com\r\n" + google, "caution")):
             self.assertEqual(self.check(ANN, head), verdict, head)
@@ -358,6 +366,13 @@ class Index(unittest.TestCase):
         self.ix()
         self.db.execute("ALTER TABLE messages RENAME COLUMN sender TO other"); self.db.commit()
         self.assertIsNone(aimail.mail_index.open_index(self.root))
+
+    def test_every_missing_column_is_noticed_at_once(self):
+        self.ix()
+        for table, column in (("recipients", "message"), ("recipients", "type"), ("addresses", "comment"), ("attachments", "name"), ("summaries", "summary")):
+            self.db.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO other"); self.db.commit()
+            self.assertIsNone(aimail.mail_index.open_index(self.root), column)
+            self.db.execute(f"ALTER TABLE {table} RENAME COLUMN other TO {column}"); self.db.commit()
 
 
 if __name__ == "__main__":

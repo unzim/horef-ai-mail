@@ -165,8 +165,11 @@ function run() {
     // replying to an unsent draft hangs all scripting of Mail until Mail is restarted (seen 2026-12-24)
     // Google shows a draft in All Mail too, so the drafts mailboxes themselves are asked; without an answer nothing is replied to
     let unsent = f.box.toLowerCase() === 'drafts';
-    try { unsent = unsent || role('drafts').some(x => x[1] === f.box || x[2].messages.whose({ messageId: q.id }).length > 0); }
-    catch (e) { return JSON.stringify({ error: 'cannot tell whether this is an unsent draft, nothing was prepared: ' + e.message }); }
+    try {
+      const drafts = role('drafts');
+      if (!drafts.length) throw new Error('Mail named no drafts mailbox');
+      unsent = unsent || drafts.some(x => x[1] === f.box || x[2].messages.whose({ messageId: q.id }).length > 0);
+    } catch (e) { return JSON.stringify({ error: 'cannot tell whether this is an unsent draft, nothing was prepared: ' + e.message }); }
     if (unsent) return JSON.stringify({ error: 'this is an unsent draft, there is nothing to reply to' });
     const mine = own(), got = addrs(m.toRecipients).concat(addrs(m.ccRecipients)).map(s => s.toLowerCase());
     const from = q.from || got.find(a => mine.includes(a));

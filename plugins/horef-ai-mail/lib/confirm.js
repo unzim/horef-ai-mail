@@ -9,14 +9,16 @@ function confirmSend(i) {
   const show = s => String(s || '').replace(/\r\n?|\u2028|\u2029/g, '\n').replace(HIDDEN, code);
   // a subject or a file name must not be able to fake another line of the summary
   const line = s => show(s).replace(/[\n\t]+/g, ' ');
+  // joiners and direction marks are ordinary in a text (Hebrew, emoji), not in an address or a file name
+  const strict = s => line(s).replace(/[\u200c-\u200f]/g, code);
   // an address is plain ASCII, or says that it is not
-  const addr = s => { const t = line(s).replace(/[\u200c-\u200f]/g, code); return /[^\x20-\x7e‹›]/.test(t) ? t + ' ‹not only Latin letters›' : t; };
+  const addr = s => { const t = strict(s); return /[^\x20-\x7e‹›]/.test(t) ? t + ' ‹not only Latin letters›' : t; };
   const app = $.NSApplication.sharedApplication;
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
   const a = $.NSAlert.alloc.init;
   a.messageText = 'Send this email?';
   const rows = [['From', [i.from].map(addr)], ['To', i.to.map(addr)], ['Cc', (i.cc || []).map(addr)], ['Bcc', (i.bcc || []).map(addr)],
-    ['Subject', [line(i.subject)]], ['Files', (i.files || []).map(line)]].filter(r => r[1].length);
+    ['Subject', [line(i.subject)]], ['Files', (i.files || []).map(strict)]].filter(r => r[1].length);
   // The summary does not scroll. A long row gives only its count there; the whole row then opens the text that scrolls.
   const long = r => r[1].length > 4 || r[1].join(', ').length > 240;
   a.informativeText = rows.map(r => r[0] + ': ' + (!long(r) ? r[1].join(', ') : r[1].length > 1 ? r[1].length + ' in all, listed below' : 'long, shown below')).join('\n')
