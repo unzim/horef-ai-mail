@@ -1,0 +1,13 @@
+{
+  "name": "horef-ai-mail",
+  "description": "Horef AI Mail: an email client for AI agents, on top of Apple Mail.",
+  "owner": { "name": "Anton Horef" },
+  "plugins": [
+    {
+      "name": "horef-ai-mail",
+      "source": "./plugins/horef-ai-mail",
+      "description": "Lets Claude search, read and answer your email in Apple Mail. Nothing is sent until you click Send in a window that shows the whole letter.",
+      "category": "productivity"
+    }
+  ]
+}

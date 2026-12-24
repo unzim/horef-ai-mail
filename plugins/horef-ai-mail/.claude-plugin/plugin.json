@@ -1,0 +1,9 @@
+{
+  "name": "horef-ai-mail",
+  "version": "0.1.0",
+  "description": "An email client for AI agents on top of Apple Mail: search, conversations, who waits for an answer, sender check, attachments, drafts. Sends only after you click Send in a window on your Mac.",
+  "license": "MIT",
+  "author": { "name": "Anton Horef" },
+  "homepage": "https://github.com/unzim/horef-ai-mail",
+  "repository": "https://github.com/unzim/horef-ai-mail"
+}
