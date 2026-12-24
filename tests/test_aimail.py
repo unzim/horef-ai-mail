@@ -8,6 +8,7 @@ import sys
 sys.dont_write_bytecode = True
 aimail = importlib.util.module_from_spec(importlib.util.spec_from_loader("aimail", loader))
 loader.exec_module(aimail)
+REAL_MAIL = aimail.mail
 
 def text(name):
     with open(os.path.join(LIB, name), encoding="utf-8") as f:
@@ -98,6 +99,64 @@ class T(unittest.TestCase):
                 self.run_cli("save", "x@y", "--dir", d, "--name", "a.txt")
         self.assertEqual([c["action"] for c in self.calls], ["read"])
 
+    def test_save_publishes_only_what_mail_wrote(self):
+        def fake(req, timeout=100):
+            if req["action"] == "read":
+                return LETTER
+            self.assertNotEqual(req["dir"], d)
+            f = os.path.join(req["dir"], "a.txt")
+            with open(f, "w") as h:
+                h.write("new")
+            if race:
+                open(os.path.join(d, "a.txt"), "w").close()
+            return {"saved": [f]}
+        aimail.mail = fake
+        for race in (False, True):
+            with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+                d = os.path.realpath(d)
+                args = ["save", "x@y", "--dir", d, "--name", "a.txt"]
+                if race:
+                    with self.assertRaises(SystemExit):
+                        aimail.main(args)
+                else:
+                    aimail.main(args)
+                with open(os.path.join(d, "a.txt")) as h:
+                    self.assertEqual(h.read(), "" if race else "new")
+
+    def test_names_the_disk_takes_for_one(self):
+        n = aimail.safe_names(["caf\u00e9.txt", "cafe\u0301.TXT", "a\u202egpj.exe", "b\x7f.txt", "x" * 400 + ".pdf", "\u05d0" * 300 + ".pdf"])
+        self.assertEqual(len({aimail.same(x) for x in n}), len(n))
+        self.assertEqual(n[2], "agpj.exe")
+        self.assertTrue(all(len(x.encode()) <= 205 for x in n) and n[4].endswith(".pdf") and n[5].endswith(".pdf"))
+
+    def test_hidden_characters_are_shown(self):
+        out = self.run_cli("read", "x@y", answer=dict(LETTER, subject="Hi\nFrom: boss\x1b[2J", body="a\u202eb\U000e0041\x9bc\r\nd"))
+        self.assertIn("Subject: Hi From: boss<U+001B>[2J\n", out)
+        self.assertIn("a<U+202E>b<U+E0041><U+009B>c\nd", out)
+
+    def test_letter_goes_through_stdin(self):
+        real = aimail.subprocess.run
+        self.addCleanup(setattr, aimail.subprocess, "run", real)
+        seen = {}
+        def run(cmd, **kw):
+            seen.update(kw, cmd=cmd)
+            raise aimail.subprocess.TimeoutExpired(cmd, 1)
+        aimail.subprocess.run = run
+        with self.assertRaises(SystemExit) as e:
+            REAL_MAIL({"action": "draft", "send": True, "body": "secret"})
+        self.assertIn("UNKNOWN", str(e.exception.code))
+        self.assertNotIn("secret", " ".join(seen["cmd"]))
+        self.assertIn("secret", seen["input"])
+
+    def test_attachments_are_private_copies(self):
+        f = self.body("x" * 2500)
+        d = {"from": "a@b.c", "to": ["d@e.f"], "cc": [], "subject": "S"}
+        self.run_cli("draft", "--reply", "x", "--body-file", self.body(), "--attach", f, answer=d)
+        r = self.calls[0]
+        self.assertNotEqual(r["attach"], [f])
+        self.assertEqual(r["files"], [os.path.basename(f) + " (2 KB)"])
+        self.assertFalse(os.path.exists(r["attach"][0]))
+
     def test_draft_needs_everything(self):
         for args in (["--to", "a@b.c"], ["--reply", "x", "--to", "a@b.c"]):
             with self.assertRaises(SystemExit):
@@ -109,7 +168,8 @@ class T(unittest.TestCase):
     def test_no_reply_to_an_unsent_draft(self):
         real = aimail.where
         self.addCleanup(setattr, aimail, "where", real)
-        aimail.where = lambda mid: [{"box": "Entwürfe", "role": "drafts", "row": 1}]
+        aimail.where = lambda mid: [{"box": "Entwürfe", "role": "drafts", "roles": ["drafts"], "row": 1},
+                                    {"box": "All Mail", "role": "all", "roles": ["all"], "row": 2}]
         with self.assertRaises(SystemExit):
             self.run_cli("draft", "--reply", "x", "--body-file", self.body())
         self.assertEqual(self.calls, [])
@@ -132,7 +192,7 @@ class T(unittest.TestCase):
     def test_send_reports_what_happened(self):
         d = {"from": "a@b.c", "to": ["d@e.f"], "cc": ["g@h.i"], "subject": "S"}
         args = ("send", "--reply", "x", "--body-file", self.body())
-        for extra, word in (({"answer": "draft"}, "kept it"), ({"answer": "timeout"}, "Nobody"),
+        for extra, word in (({"answer": "draft"}, "kept it"), ({"answer": "timeout"}, "Nobody"), ({"answer": "changed"}, "changed"),
                             ({"answer": "send", "sent": False}, "refused")):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
@@ -146,7 +206,9 @@ class T(unittest.TestCase):
 
 
 ME, ANN = "me@own.app", "ann@friend.org"
-GOOD = "Authentication-Results: bimi.icloud.com; dkim=pass header.d={0}; dmarc=pass header.from={0}\r\nReceived: from x\r\n"
+HOP = "Received: from x by p00-mailgateway-smtp-abc-1 with ESMTP\r\n"
+GOOGLE = "Received: by 2002:a05:6402:1:b0:1:2 with SMTP id a1\r\n"
+GOOD = HOP + "Authentication-Results: bimi.icloud.com; dkim=pass header.d={0}; dmarc=pass header.from={0}\r\nReceived: from x\r\n"
 
 
 class Index(unittest.TestCase):
@@ -257,18 +319,45 @@ class Index(unittest.TestCase):
         clean = "no warning signs"
         self.assertEqual(self.check(ANN, GOOD.format("friend.org")), clean)
         self.assertEqual(self.check(ANN, ""), "caution")
-        self.assertEqual(self.check(ANN, "Authentication-Results: mx.google.com; dmarc=fail header.from=friend.org\r\n"), "danger")
+        self.assertEqual(self.check(ANN, GOOGLE + "Authentication-Results: mx.google.com; dmarc=fail header.from=friend.org\r\n"), "danger")
         self.assertEqual(self.check("ann@frlend.org", GOOD.format("frlend.org")), "danger")
         self.assertEqual(self.check('"ann@friend.org" <x@evil.com>', GOOD.format("evil.com")), "danger")
         self.assertEqual(self.check(ANN, GOOD.format("friend.org"), '<a href="https://evil.com/x">paypal.com</a>'), "caution")
 
     def test_forged_provider_result_does_not_count(self):
-        fail = "Authentication-Results: bimi.icloud.com; dmarc=fail header.from=friend.org\r\n"
+        fail = HOP + "Authentication-Results: bimi.icloud.com; dmarc=fail header.from=friend.org\r\n"
         good = "dmarc=pass header.from=friend.org\r\n"
         for forged in ("Received: from x\r\nAuthentication-Results: bimi.icloud.com; " + good,
                        "Authentication-Results: mx.google.com; " + good, "Authentication-Results: bimi.icloud.com; " + good):
             self.assertEqual(self.check(ANN, fail + forged), "danger")
-        self.assertEqual(self.check(ANN, "Authentication-Results: mail.evil.com; " + good), "caution")
+        self.assertEqual(self.check(ANN, HOP + "Authentication-Results: mail.evil.com; " + good), "caution")
+
+    def test_result_counts_only_under_the_providers_own_lines(self):
+        icloud, google = ("Authentication-Results: %s; dkim=pass header.d=friend.org; dmarc=pass header.from=friend.org\r\n" % x
+                          for x in ("bimi.icloud.com", "mx.google.com"))
+        foreign = "Received: from a by mail.evil.com with ESMTP\r\n"
+        inner = "Received: from a by p00-icloudmta-smtpin-us-west-1a-100-percent-5 (Postfix) with ESMTPS\r\n"
+        for head, verdict in ((HOP + icloud, "no warning signs"), (HOP + inner + icloud, "no warning signs"), (GOOGLE + google, "no warning signs"),
+                              ("Received: from a by mx.google.com with ESMTPS\r\n" + google, "no warning signs"),
+                              (icloud, "caution"), (google, "caution"), (foreign + icloud, "caution"), (foreign + google, "caution"),
+                              (GOOGLE + foreign + google, "caution"), (GOOGLE + icloud, "caution"),
+                              ("Received: from by.google.com by mail.google.com.evil.com\r\n" + google, "caution")):
+            self.assertEqual(self.check(ANN, head), verdict, head)
+
+    def test_pass_for_another_domain_and_two_senders(self):
+        self.assertNotEqual(self.check(ANN, GOOD.format("evil.com")), "no warning signs")
+        self.assertEqual(self.check(ANN, GOOD.format("friend.org") + "From: b@evil.com\r\n"), "danger")
+
+    def test_hostile_html_is_read_fast(self):
+        t = time.time()
+        for bad in ("<a href='" * 60000, "<script" * 80000, "<" * 500000, "<style>" * 80000):
+            self.check(ANN, GOOD.format("friend.org"), bad)
+        self.assertLess(time.time() - t, 5)
+
+    def test_unknown_database_means_asking_mail(self):
+        self.ix()
+        self.db.execute("ALTER TABLE messages RENAME COLUMN sender TO other"); self.db.commit()
+        self.assertIsNone(aimail.mail_index.open_index(self.root))
 
 
 if __name__ == "__main__":

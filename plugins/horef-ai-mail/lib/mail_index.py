@@ -33,8 +33,12 @@ def open_index(root=None, roles=None):
         db.create_function("has", 2, lambda a, b: b in (a or "").casefold(), deterministic=True)
         db.execute("select ROWID, conversation_id, global_message_id from messages limit 1")
         db.execute("select message_id_header from message_global_data limit 1")
-        return Index(db, root, roles)
-    except sqlite3.Error:
+        # every table and column the commands use: another macOS may lack some, then aimail asks Mail instead of failing halfway
+        ix = Index(db, root, roles)
+        ix.rows("0 and u.summary = '' and exists (select 1 from recipients r join addresses p on p.ROWID = r.address where p.comment = '' "
+                "and r.type = 0 and r.position = 0) and exists (select 1 from attachments x where x.name = '')")
+        return ix
+    except (sqlite3.Error, AttributeError, TypeError, ValueError):
         return None
 
 
@@ -49,12 +53,22 @@ class Index:
         given = (roles(self.key) if roles else None) or {}
         said = {(acc.casefold(), n.casefold()): role for role, pairs in given.items() for acc, n in pairs}
         told = {acc for acc, _ in said}
+        # two mailboxes of an account with the same last name ("Drafts" and "Work/Drafts"): the role is the provider's or the upper one's
+        first = {}
+        for r in listed:
+            u = urlsplit(r["url"])
+            path = [unquote(p) for p in u.path.strip("/").split("/")]
+            first.setdefault((u.netloc, path[-1].casefold()), []).append((not path[0].startswith("["), len(path), r["id"]))
+        chief = {min(v)[2] for v in first.values()}
         for r in listed:
             u = urlsplit(r["url"])
             parts = [unquote(p) for p in u.path.strip("/").split("/")]
             top = "Notes" if parts[0] == "Notes" else parts[-1]
             acc, low = u.netloc.casefold(), top.casefold()
-            role = "all" if r["id"] in everything else said.get((acc, low))
+            if u.scheme == "local":
+                acc = ""  # On My Mac: Mail names these without an account
+            role = said.get((acc, low)) if r["id"] in chief else None
+            role = role or ("all" if r["id"] in everything else None)
             if not role:
                 role = NAMES.get(low)
                 if acc in told and role in ("drafts", "trash", "junk", "sent"):
@@ -249,9 +263,37 @@ def plain(msg):
     t = part_text(msg, "plain")
     if t.strip():
         return t
-    t = re.sub(r"(?is)<(style|script|head)\b.*?</\1>", " ", part_text(msg, "html"))
-    t = re.sub(r"(?i)<(br|/p|/div|/tr|/li)\b[^>]*>", "\n", t)
-    return re.sub(r"[ \t\xa0]+", " ", html.unescape(re.sub(r"<[^>]+>", " ", t)))
+    t = part_text(msg, "html")[:LONGEST]
+    for tag in ("style", "script", "head"):
+        t = without(t, tag)
+    t = re.sub(r"(?i)<(br|/p|/div|/tr|/li)\b[^<>]*>", "\n", t)
+    return re.sub(r"[ \t\xa0]+", " ", html.unescape(re.sub(r"<[^<>]+>", " ", t)))
+
+
+LONGEST = 2_000_000
+
+
+def without(t, tag):
+    """Drop <tag>...</tag>. One pass, so a letter made of a million open tags cannot stop the program."""
+    out, at, close = [], 0, re.compile(rf"(?i)</{tag}\s{{0,9}}>")
+    for m in re.finditer(rf"(?i)<{tag}\b", t):
+        if m.start() < at:
+            continue
+        end = close.search(t, m.end())
+        if not end:
+            break
+        out += [t[at:m.start()], " "]
+        at = end.end()
+    return "".join(out) + t[at:]
+
+
+def links(t):
+    """(address, shown text) of every link, in one pass."""
+    for piece in re.split(r"(?i)<a(?=\s)", t[:LONGEST])[1:]:
+        tag, _, rest = piece[:20000].partition(">")
+        m = re.search(r"(?i)\bhref\s{0,9}=\s{0,9}[\"']?(https?://[^\"'\s>]+)", tag)
+        if m:
+            yield m[1], re.split(r"(?i)</a\b", rest, maxsplit=1)[0][:2000]
 
 
 def unquoted(t):
@@ -282,28 +324,45 @@ def near(a, b):
     return a[i + 1:] == b[i + 1:] or a[i:] == b[i + 1:] or a[i + 1:] == b[i:] or (a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:])
 
 
+def written_by(server, by):
+    """Is this Received line the work of the provider that signs its checks as `server`?"""
+    if server == "icloud":
+        return bool(re.fullmatch(r"p\d+-(?:mail[\w-]*-smtp|icloudmta-smtpin)-[\w-]+|[\w.-]+\.(icloud|me|apple)\.com", by))
+    return bool(re.fullmatch(r"([\w-]+\.)*google\.com", by))
+
+
 def results(msg):
-    """spf, dkim, dmarc as our own mail provider wrote them. Only its block at the top counts: below the next
-    Received line, or under a foreign name, anybody could have written it."""
-    out, inside, provider = {}, False, None
+    """spf, dkim, dmarc as our own mail provider wrote them. Anybody can write such a block into a letter, so it counts only
+    where the provider puts its own: above it stand only the provider's own Received lines, and it is the first one there."""
+    out, by, found = {}, [], None
     for k, v in msg.items():
         k = k.lower()
-        if k == "authentication-results":
-            v = re.sub(r"\([^()]*\)", " ", str(v))
-            server = v.split(";")[0].split()[0].casefold() if v.split(";")[0].split() else ""
-            if not (server.endswith(".icloud.com") or server in ("mx.google.com", "google.com")):
-                continue
-            if provider not in (None, org(server)):
-                continue
-            inside, provider = True, org(server)
-            here = {}
-            for m in re.finditer(r"\b(spf|dkim|dmarc)=(\w+)([^;]*)", v, re.I):
-                prop = re.search(r"(?:header\.(?:d|i|from)|smtp\.mailfrom)=\S*?([\w.-]+\.\w+)(?=[\s;]|$)", m[3])
-                here.setdefault(m[1].lower(), []).append((m[2].lower(), org(prop[1]) if prop else ""))
-            for method, found in here.items():
-                out.setdefault(method, found)
-        elif inside and k == "received":
+        if k not in ("received", "authentication-results"):
+            continue
+        v = re.sub(r"\([^()]*\)", " ", str(v)[:8000])
+        if k == "received":
+            if found:
+                break
+            m = re.search(r"\bby\s+([^\s;]+)", v)
+            by.append(m[1].casefold() if m else "")
+            continue
+        head = v.split(";")[0].split()
+        server = head[0].casefold() if head else ""
+        kind = "icloud" if server.endswith(".icloud.com") else "google" if server in ("mx.google.com", "google.com") else None
+        if found is None:
+            # Google names its inner hops by a bare IPv6 address, often the only line above its block
+            if not kind or not by or not all(written_by(kind, b) or (kind == "google" and re.fullmatch(r"[0-9a-f]*:[0-9a-f:]+", b)) for b in by):
+                return {}
+            found = server
+        elif server != found and not (kind == "icloud" and found.endswith(".icloud.com")):
             break
+        here = {}
+        for m in re.finditer(r"\b(spf|dkim|dmarc)=(\w+)([^;]*)", v, re.I):
+            want = {"dkim": r"header\.[di]", "spf": r"smtp\.mailfrom", "dmarc": r"header\.from"}[m[1].lower()]
+            prop = re.search(want + r"=(\S{1,320})", m[3])
+            here.setdefault(m[1].lower(), []).append((m[2].lower(), org(prop[1]) if prop else ""))
+        for method, got in here.items():
+            out.setdefault(method, got)
     return out
 
 
@@ -313,10 +372,15 @@ BRANDS = {"apple.com", "icloud.com", "google.com", "gmail.com", "paypal.com", "m
 def check(raw, known, earlier):
     msg = parse(raw)
     name, addr = email.utils.parseaddr(str(msg.get("From", "")))
+    name = name[:300]
     dom, notes = org(addr), []
     add = lambda level, text: notes.append({"level": level, "text": text})
+    if len(msg.get_all("From", [])) > 1:
+        add("high", "the letter has two senders in its header; mail programs may show different ones")
     auth = results(msg)
     state = {m: ("pass" if any(x == "pass" for x, _ in v) else v[0][0]) for m, v in auth.items()}
+    if state.get("dmarc") == "pass" and ("pass", dom) not in auth["dmarc"]:
+        state["dmarc"] = "pass for another domain"
     aligned = any(s == "pass" and d == dom for m in ("dkim", "spf") for s, d in auth.get(m, []))
     if not auth:
         add("medium", "no sender checks (SPF, DKIM, DMARC) by a provider aimail knows (iCloud, Google) in this letter, so the sender is not proven")
@@ -328,7 +392,7 @@ def check(raw, known, earlier):
     shown = re.search(r"[\w.+-]+@([\w-]+\.)+\w+", name)
     if shown and org(shown[0]) != dom:
         add("high", f"the name shows {shown[0]}, the real address is {addr}")
-    if dom.startswith("xn--") or ".xn--" in dom:
+    if dom.startswith("xn--") or ".xn--" in dom or not dom.isascii():
         add("medium", f"the domain has non-Latin letters: {dom}")
     if dom not in known | BRANDS:
         head, _, tail = dom.partition(".")
@@ -340,8 +404,8 @@ def check(raw, known, earlier):
     back = email.utils.parseaddr(str(msg.get("Reply-To", "")))[1]
     if back and org(back) != dom:
         add("low", f"answers go to another domain: {back}")
-    for href, label in re.findall(r"(?is)<a\b[^>]*?href=[\"']?(https?://[^\"'\s>]+)[^>]*>(.*?)</a>", part_text(msg, "html")):
-        t = re.sub(r"<[^>]+>|\s", "", html.unescape(label))
+    for href, label in links(part_text(msg, "html")):
+        t = re.sub(r"<[^<>]+>|\s", "", html.unescape(label))
         m = re.match(r"(?i)(?:https?://)?((?:[\w-]+\.)+[a-z]{2,})(?:[/:?#]|$)", t)
         try:
             host = urlsplit(html.unescape(href)).hostname or ""

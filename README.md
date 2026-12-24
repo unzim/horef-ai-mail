@@ -48,8 +48,9 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
 
 ## How your email is protected
 
-- **Sending needs your click.** The window shows sender, recipients, subject, files and the full text. Return,
-  Escape, "Keep as Draft" or no answer keep the letter in Drafts. There is no option to skip the window.
+- **Sending needs your click.** The window shows sender, recipients, subject, files and the full text as Mail
+  holds them, and makes hidden characters visible. Return, Escape, "Keep as Draft" or no answer keep the letter in
+  Drafts. If the letter changes in Mail while the window is open, it is not sent. There is no option to skip the window.
 - **No deleting, no moving, no bulk mail.** There are no commands for it.
 - **aimail has no server and sends no statistics.** It reads Mail's files on your Mac (read-only) and asks Mail for
   the rest. What your AI agent reads goes to that agent's provider, like everything else in the conversation.
@@ -61,6 +62,7 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
 
 - The window opens on the Mac where `aimail` runs, not on your phone.
 - `check` trusts results from iCloud and Google only; for other providers it says "not proven".
+- If Mail stops answering during `send`, `aimail` cannot know the result and says so: look in Sent and Drafts.
 - `--body` finds only letters whose text Mail has downloaded.
 - Mail's index is not documented by Apple. If an update changes it, search falls back to asking Mail.
 - Tested on macOS 27.3 with iCloud and Google accounts in English. Mailboxes in other languages are recognised

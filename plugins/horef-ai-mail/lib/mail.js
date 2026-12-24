@@ -1,7 +1,9 @@
-// Apple Mail side of aimail (JXA). argv[0] = JSON request, prints JSON.
+// Apple Mail side of aimail (JXA). Reads a JSON request from stdin (arguments of a process are visible to others), prints JSON.
 // A letter leaves only through finish(), after a click on Send in the window of confirm.js.
-function run(argv) {
-  const q = JSON.parse(argv[0]), M = Application('Mail');
+function run() {
+  ObjC.import('Foundation');
+  const input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const q = JSON.parse($.NSString.alloc.initWithDataEncoding(input, $.NSUTF8StringEncoding).js), M = Application('Mail');
   if (!M.running()) return JSON.stringify({ error: 'Mail is not running: open -g -a Mail' });
   const iso = d => { try { return d.toISOString(); } catch (e) { return ''; } };
   const own = () => [].concat(...M.accounts().map(a => a.emailAddresses() || [])).map(s => s.toLowerCase());
@@ -34,14 +36,32 @@ function run(argv) {
   // the hidden compose object would stay in Mail after the draft is saved
   const done = (o, info) => { delay(1); try { M.close(o, { saving: 'no' }); } catch (e) {} return JSON.stringify(info); };
   const finish = (o, text) => {
-    // what Mail really holds, not what was asked for
-    const info = { from: o.sender(), to: addrs(o.toRecipients), cc: addrs(o.ccRecipients), bcc: addrs(o.bccRecipients), subject: o.subject() };
+    // What Mail really holds, not what was asked for. Anything that cannot be read stops the letter: no silent empty list here.
+    const held = () => ({
+      from: o.sender(), to: o.toRecipients.address(), cc: o.ccRecipients.address(), bcc: o.bccRecipients.address(), subject: o.subject(),
+      text: (o.content() || '').replace(/\uFFFC/g, ''), count: o.content.attachments.length
+    });
+    let now;
+    try {
+      now = held();
+      for (let k = 0; k < 10 && now.count !== q.attach.length; k++) { delay(1); now = held(); }
+      if (![now.to, now.cc, now.bcc].every(Array.isArray) || !now.from || !now.to.length) throw new Error('no sender or recipients');
+      if (now.count !== q.attach.length) throw new Error('Mail holds ' + now.count + ' attachments instead of ' + q.attach.length);
+      if (!now.text.trim() && text.trim()) throw new Error('Mail holds no text');
+    } catch (e) {
+      o.save();
+      return done(o, { error: 'the letter in Mail could not be verified (' + e.message + '); NOT sent, look at it in Drafts' });
+    }
+    const info = { from: now.from, to: now.to, cc: now.cc, bcc: now.bcc, subject: now.subject };
     if (!q.send) { o.save(); return done(o, info); }
-    ObjC.import('Foundation');
     const src = $.NSString.stringWithContentsOfFileEncodingError(q.confirm, $.NSUTF8StringEncoding, null).js;
     const confirmSend = new Function(src + '; return confirmSend;')();
-    info.answer = confirmSend(Object.assign({}, info, { text, files: q.attach.map(p => p.split('/').pop()), wait: q.wait }));
+    info.answer = confirmSend(Object.assign({}, info, { text: now.text, files: q.files, wait: q.wait }));
     if (info.answer !== 'send') { o.save(); return done(o, info); }
+    // the letter may have been changed in Mail while the window was open: only what was shown may leave
+    let same = false;
+    try { same = JSON.stringify(held()) === JSON.stringify(now); } catch (e) {}
+    if (!same) { info.answer = 'changed'; o.save(); return done(o, info); }
     const start = new Date(Date.now() - 5000);
     info.sent = o.send();
     if (!info.sent) { o.save(); return done(o, info); }
@@ -69,7 +89,7 @@ function run(argv) {
 
   if (q.action === 'roles') {
     const out = {};
-    for (const k in PLACES) out[k] = role(k).filter(x => x[3]).map(x => [x[3], x[1]]);
+    for (const k in PLACES) out[k] = role(k).map(x => [x[3], x[1]]);
     return JSON.stringify({ roles: out });
   }
 
@@ -143,9 +163,11 @@ function run(argv) {
 
   if (q.action === 'draft') {
     // replying to an unsent draft hangs all scripting of Mail until Mail is restarted (seen 2026-12-24)
-    let drafts = ['drafts'];
-    try { drafts = drafts.concat(role('drafts').map(x => x[1].toLowerCase())); } catch (e) {}
-    if (drafts.includes(f.box.toLowerCase())) return JSON.stringify({ error: 'this is an unsent draft, there is nothing to reply to' });
+    // Google shows a draft in All Mail too, so the drafts mailboxes themselves are asked; without an answer nothing is replied to
+    let unsent = f.box.toLowerCase() === 'drafts';
+    try { unsent = unsent || role('drafts').some(x => x[1] === f.box || x[2].messages.whose({ messageId: q.id }).length > 0); }
+    catch (e) { return JSON.stringify({ error: 'cannot tell whether this is an unsent draft, nothing was prepared: ' + e.message }); }
+    if (unsent) return JSON.stringify({ error: 'this is an unsent draft, there is nothing to reply to' });
     const mine = own(), got = addrs(m.toRecipients).concat(addrs(m.ccRecipients)).map(s => s.toLowerCase());
     const from = q.from || got.find(a => mine.includes(a));
     if (!from) return JSON.stringify({ error: 'the letter was sent to none of Mail\'s addresses; give --from' });
