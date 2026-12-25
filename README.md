@@ -50,7 +50,7 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
 
 - **In the chat, Claude Code asks you before each letter.** The question shows sender, recipients, subject, files and
   your text; of a long earlier letter under an answer it shows the size, the beginning and the end. Nothing is created
-  in Mail before you allow it. Claude Code asks on every call, also in auto and bypass modes, and an allow rule does not skip it. It works
+  in Mail before you allow it. Claude Code asks on every call, also in auto mode (bypass mode has not been checked), and an allow rule does not skip it. It works
   wherever you answer Claude Code's questions, so you need not see the Mac's screen. Needs Claude Code 2.1.246 or newer.
   If the letter in Mail comes out different from the one you saw (more than spaces and line breaks), it is not sent and
   stays in Drafts. A letter with hidden characters goes only through the window.
