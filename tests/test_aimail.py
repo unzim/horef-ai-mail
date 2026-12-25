@@ -200,8 +200,9 @@ class T(unittest.TestCase):
         # nobody asked, or a changed file: stop before anything exists in Mail; the files once more after Mail has read them
         made = js.index("M.OutgoingMessage(")
         self.assertLess(js.index("if (q.send && !q.expect)"), made)
-        self.assertLess(js.index("if (!intact()) return"), made)
-        self.assertLess(js.index("if (!intact()) info.differs.push('files')"), js.index("o.send()"))
+        self.assertLess(js.index("if (before === null || !intact()) return"), made)
+        self.assertLess(js.index("before = times()"), js.index("if (before === null || !intact()) return"))
+        self.assertLess(js.index("if (!intact() || !untouched()) info.differs.push('files')"), js.index("o.send()"))
         win = text("confirm.js")
         self.assertIn("r === 1001 ? 'send'", win)
         self.assertIn("send.keyEquivalent = ''", win)

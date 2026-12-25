@@ -43,7 +43,7 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
 | `aimail read ID` | the letter and its list of attachments |
 | `aimail save ID --dir DIR` | saves attachments, never over an existing file |
 | `aimail draft …` | puts a new letter, an answer or a forward into Drafts |
-| `aimail send …` | the same, then asks you in a window |
+| `aimail send …` | asks you in a window, then sends the letter or puts it into Drafts |
 | `aimail refresh`, `accounts`, `doctor` | fetch new letters; your accounts; what works and what is missing |
 
 ## How your email is protected
@@ -58,7 +58,7 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
   and makes hidden characters visible (direction marks in the text stay as they are). Return, Escape, "Keep as Draft" or no answer keep the letter in
   Drafts. Nothing is created in Mail before you answer. There is no option to skip the window.
 - **Attachments are checked too.** They are copied and their SHA-256 is taken before you are asked. If a copy is different
-  when Mail reads it, the letter is not sent.
+  when Mail reads it, or was touched in between, the letter is not sent.
 - **No deleting, no moving, no bulk mail.** There are no commands for it.
 - **aimail has no server and sends no statistics.** It reads Mail's files on your Mac (read-only) and asks Mail for
   the rest. What your AI agent reads goes to that agent's provider, like everything else in the conversation.

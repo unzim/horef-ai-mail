@@ -35,11 +35,12 @@ function run() {
   };
   const addrs = list => { try { return list.address() || []; } catch (e) { return []; } };
   const bare = s => { const m = /<([^<>]+)>\s*$/.exec(s || ''); return (m ? m[1] : s || '').trim(); };
-  const squeeze = s => String(s || '').replace(/\uFFFC/g, '').replace(/[\s\u00a0\u200b]+/g, ' ').trim();
+  const squeeze = s => String(s || '').replace(/\uFFFC/g, '').replace(/[\s\u00a0]+/g, ' ').trim();
   const who = list => JSON.stringify(list.map(x => String(x).toLowerCase()).sort());
-  // the letter the person allowed against the one Mail holds; Mail may only wrap lines and spaces differently
+  // the letter the person allowed against the one Mail holds; Mail may only wrap lines and spaces differently, and it gives
+  // a zero-width space back as a space (seen 2026-12-25), so only the allowed text is read that way
   const differs = (now, e) => {
-    const same = { from: bare(now.from).toLowerCase() === bare(e.from).toLowerCase(), subject: now.subject === e.subject, text: squeeze(now.text) === squeeze(e.text), files: now.count === e.count };
+    const same = { from: bare(now.from).toLowerCase() === bare(e.from).toLowerCase(), subject: now.subject === e.subject, text: squeeze(now.text) === squeeze(String(e.text || '').replace(/\u200b/g, ' ')), files: now.count === e.count };
     for (const k of ['to', 'cc', 'bcc']) same[k] = who(now[k]) === who(e[k]);
     return Object.keys(same).filter(k => !same[k]);
   };
@@ -64,14 +65,24 @@ function run() {
     return JSON.stringify(p);
   };
   // Mail reads a file when it is attached (seen 2026-12-25) and tells nothing about it afterwards, so the copies are compared
-  // with their SHA-256 from before the question, both before and after Mail reads them
+  // with their SHA-256 from before the question, both before and after Mail reads them. A copy swapped only for that moment
+  // and put back shows in the change times of the file and its folders: writing or renaming sets them, no program can set them back
   const shell = Application.currentApplication();
   shell.includeStandardAdditions = true;
   const intact = () => {
     if (!Array.isArray(q.prints) || q.prints.length !== q.attach.length) return false;
-    try { return q.attach.every((p, i) => shell.doShellScript("/usr/bin/shasum -a 256 < '" + p.replace(/'/g, "'\\''") + "'").split(' ')[0] === q.prints[i]); }
+    try { return q.attach.every((p, i) => shell.doShellScript('/usr/bin/shasum -a 256 < ' + quoted(p)).split(' ')[0] === q.prints[i]); }
     catch (e) { return false; }
   };
+  const quoted = s => "'" + s.replace(/'/g, "'\\''") + "'";
+  const times = () => {
+    if (!q.attach.length) return '';
+    const all = [q.folder];
+    for (const p of q.attach) all.push(p, p.slice(0, p.lastIndexOf('/')));
+    return shell.doShellScript("/usr/bin/stat -f '%d %i %Fc' " + all.map(quoted).join(' '));
+  };
+  let before = null;
+  const untouched = () => { try { return before !== null && times() === before; } catch (e) { return false; } };
   const attach = o => {
     q.attach.forEach(p => o.content.attachments.push(M.Attachment({ fileName: Path(p) })));
     if (q.attach.length) delay(2);
@@ -96,7 +107,7 @@ function run() {
     const info = { from: now.from, to: now.to, cc: now.cc, bcc: now.bcc, subject: now.subject };
     if (!q.send) { o.save(); return done(o, info); }
     info.differs = differs(now, q.expect);
-    if (!intact()) info.differs.push('files');
+    if (!intact() || !untouched()) info.differs.push('files');
     // the last look: only what was shown may leave
     try { if (JSON.stringify(held()) !== JSON.stringify(now)) info.differs.push('letter'); } catch (e) { info.differs.push('letter'); }
     info.answer = info.differs.length ? 'changed' : 'send';
@@ -165,7 +176,8 @@ function run() {
 
   if (q.action === 'draft' && !q.look) {
     if (q.send && !q.expect) return JSON.stringify({ error: 'nobody was asked about this letter; NOT sent' });
-    if (!intact()) return JSON.stringify({ error: 'an attachment changed after it was prepared; NOT sent, nothing was made in Mail' });
+    try { before = times(); } catch (e) {}
+    if (before === null || !intact()) return JSON.stringify({ error: 'an attachment changed after it was prepared; NOT sent, nothing was made in Mail' });
   }
   if (q.action === 'draft' && !q.id) {
     if (!own().includes(q.from.toLowerCase())) return JSON.stringify({ error: 'not an address of Mail: ' + q.from });

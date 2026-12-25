@@ -296,7 +296,7 @@ def compose(a, body, tmp):
     if a.forward:
         forward(req, a.forward.strip("<>"), tmp)
     req["files"] = [f"{os.path.basename(f)} ({size(os.path.getsize(f))})" for f in req["attach"]]
-    req["prints"] = prints(req["attach"])
+    req["prints"], req["folder"] = prints(req["attach"]), tmp
     return req
 
 
