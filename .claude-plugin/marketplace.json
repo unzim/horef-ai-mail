@@ -6,7 +6,7 @@
     {
       "name": "horef-ai-mail",
       "source": "./plugins/horef-ai-mail",
-      "description": "Lets Claude search, read and answer your email in Apple Mail. Nothing is sent until you click Send in a window that shows the whole letter.",
+      "description": "Lets Claude search, read and answer your email in Apple Mail. Nothing is sent until you allow that very letter in the chat, or click Send in a window on your Mac.",
       "category": "productivity"
     }
   ]

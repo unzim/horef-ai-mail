@@ -1,5 +1,6 @@
 """python3 tests/test_aimail.py - no Mail needed, the osascript side is replaced."""
-import contextlib, importlib.machinery, importlib.util, io, json, os, re, sqlite3, tempfile, time, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, os, re, sqlite3, subprocess, tempfile, time, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.join(HERE, "..", "plugins", "horef-ai-mail", "lib")
@@ -388,6 +389,200 @@ class Index(unittest.TestCase):
             self.db.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO other"); self.db.commit()
             self.assertIsNone(aimail.mail_index.open_index(self.root), column)
             self.db.execute(f"ALTER TABLE {table} RENAME COLUMN other TO {column}"); self.db.commit()
+
+
+class Chat(unittest.TestCase):
+    """lib/chat.py: the question in the chat. Mail is replaced, nothing is sent."""
+    def setUp(self):
+        sys.path.insert(0, LIB)
+        import chat
+        self.m, self.c, self.calls = chat, chat.Chat(), []
+        self.held = {"from": "me@example.com", "to": ["f@example.com"], "cc": [], "bcc": [], "subject": "Hi", "text": "Hello\n\nF:\n> old"}
+        self.answer = {"sent": True, "inSent": True, "answer": "send"}
+        real = self.real = chat.aimail.mail
+        self.addCleanup(setattr, chat.aimail, "mail", real)
+        def fake(req, timeout=100):
+            self.calls.append(req)
+            return dict(self.held) if req.get("look") else self.answer
+        chat.aimail.mail = fake
+        self.hello()
+        self.addCleanup(lambda: [self.c.forget(k) for k in list(self.c.ready)])
+
+    def hello(self, name="claude-code", version="2.1.336"):
+        self.c.answer({"method": "initialize", "params": {"clientInfo": {"name": name, "version": version}}})
+
+    def call(self, tool, args):
+        r = self.c.answer({"method": "tools/call", "params": {"name": tool, "arguments": args}})
+        return r["isError"], r["content"][0]["text"]
+
+    def prepare(self, **kw):
+        bad, t = self.call("prepare_letter", dict({"to": ["f@example.com"], "subject": "Hi", "from": "me@example.com", "body": "Hello"}, **kw))
+        self.assertFalse(bad, t)
+        return json.loads(t.split("\n", 1)[1])
+
+    def sends(self):
+        return [c for c in self.calls if c["send"]]
+
+    def test_send_tool_always_asks(self):
+        tools = {t["name"]: t for t in self.c.answer({"method": "tools/list"})["tools"]}
+        self.assertIs(tools["send_letter"]["_meta"]["anthropic/requiresUserInteraction"], True)
+        self.assertNotIn("_meta", tools["prepare_letter"])
+
+    def test_sends_what_was_shown_once(self):
+        f = self.prepare()
+        self.assertEqual((f["text"], f["quoted"]), ("Hello", "F:\n> old"))
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(self.call("send_letter", dict(f, cc=[])), (False, "Sent."))
+        self.assertEqual(self.sends()[0]["expect"], self.held)
+        self.assertTrue(self.call("send_letter", f)[0])
+        self.assertEqual(len(self.sends()), 1)
+
+    def test_any_difference_is_refused(self):
+        f = self.prepare()
+        for k, v in {"to": ["x@example.com"], "text": "Hello!", "subject": "Hi ", "from": "o@example.com", "bcc": ["x@example.com"], "quoted": ""}.items():
+            self.assertTrue(self.call("send_letter", dict(f, **{k: v}))[0], k)
+        self.assertEqual(self.sends(), [])
+
+    def test_program_that_may_not_ask_cannot_send(self):
+        for who in (("other", "9.9.9"), ("claude-code", "2.1.245"), ("claude-code", None)):
+            self.hello(*who)
+            self.assertTrue(self.call("send_letter", self.prepare())[0])
+        self.assertEqual(self.sends(), [])
+
+    def test_too_old(self):
+        f = self.prepare()
+        next(iter(self.c.ready.values()))["at"] -= self.m.KEEP + 1
+        self.assertTrue(self.call("send_letter", f)[0])
+        self.assertEqual(self.sends(), [])
+
+    def test_disguised_letter_needs_the_window(self):
+        for k, v in {"text": "Pay\u202eevil", "to": ["\u0430@example.com"], "subject": "a\u200bb", "from": "a\nb@example.com"}.items():
+            self.held = dict(self.held, **{k: v})
+            bad, t = self.call("prepare_letter", {"to": ["f@example.com"], "subject": "Hi", "from": "me@example.com", "body": "Hello"})
+            self.assertTrue(bad and "aimail send" in t, k)
+
+    def test_mail_changed_or_refused(self):
+        for a, word in (("changed", "different"), ("send", "refused")):
+            self.answer = {"sent": False, "answer": a}
+            bad, t = self.call("send_letter", self.prepare())
+            self.assertTrue(bad and word in t and "NOT sent" in t)
+
+    def test_long_quote_is_named_by_size(self):
+        self.held["text"] = "Hello\n\n" + "> old line\n" * 200
+        self.assertIn("characters of the earlier letter", self.prepare()["quoted"])
+
+    def test_forward_is_shown_whole(self):
+        self.held["text"] = "FYI\n\n" + "old line\n" * 200
+        with mock.patch.object(self.m.aimail, "compose", return_value={"files": []}):
+            f = self.prepare(forward="x@y", subject=None)
+        self.assertEqual((f["text"], f.get("quoted")), (self.held["text"].strip(), None))
+
+    def test_extra_fields_and_hidden_body(self):
+        self.assertTrue(self.call("send_letter", dict(self.prepare(), dry_run=True))[0])
+        self.assertEqual(self.sends(), [])
+        q = {"to": ["f@example.com"], "subject": "Hi", "from": "me@example.com", "body": "a\ufffcb"}
+        self.assertIn("aimail send", self.call("prepare_letter", q)[1])
+
+    def test_differing_fields_and_errors_are_named(self):
+        self.answer = {"sent": False, "answer": "changed", "differs": ["to", "text"]}
+        self.assertIn("(to, text)", self.call("send_letter", self.prepare())[1])
+        f = self.prepare()
+        def gone(req, timeout=100):
+            sys.exit("aimail: no such letter")
+        with mock.patch.object(self.m.aimail, "mail", gone):
+            self.assertRegex(self.call("send_letter", f)[1], "no such letter.*NOT sent")
+
+    def test_letters_that_look_alike_stay_apart(self):
+        a, b = self.prepare(), self.prepare()
+        self.assertEqual({k: v for k, v in a.items() if k != "letter"}, {k: v for k, v in b.items() if k != "letter"})
+        self.assertNotEqual(a["letter"], b["letter"])
+        self.assertEqual(len(self.c.ready), 2)
+        self.assertFalse(self.call("send_letter", a)[0])
+        self.assertFalse(self.call("send_letter", b)[0])
+
+    def test_direction_marks_in_own_text(self):
+        self.held["text"] = "Pay 100\u200f-200"
+        self.assertTrue(self.call("prepare_letter", {"to": ["f@example.com"], "subject": "Hi", "from": "me@example.com", "body": "x"})[0])
+
+    def test_expired_copies_go_away_by_themselves(self):
+        with mock.patch.object(self.m, "KEEP", 0.05):
+            self.prepare()
+            tmp = next(iter(self.c.ready.values()))["tmp"]
+            for _ in range(40):
+                if not os.path.exists(tmp):
+                    break
+                time.sleep(0.05)
+        self.assertFalse(os.path.exists(tmp) or self.c.ready)
+
+    def test_odd_requests(self):
+        for p in ([1], "x", {"name": ["a"]}, {"name": "send_letter", "arguments": [1]}, {"clientInfo": "x", "protocolVersion": "9999-01-01"}):
+            for method in ("initialize", "tools/call", "ping"):
+                self.c.answer({"method": method, "params": p})
+        self.assertEqual(self.c.answer({"method": "initialize", "params": {"protocolVersion": "9999-01-01"}})["protocolVersion"], "2025-06-18")
+
+    def test_unreadable_answer_to_send_is_unknown(self):
+        for out in ("", "x", "[]", "{}", '{"answer": "send"}', '{"answer": "send", "sent": null}'):
+            r = subprocess.CompletedProcess([], 0, out, "")
+            with mock.patch.object(self.m.aimail.subprocess, "run", return_value=r):
+                with self.assertRaisesRegex(RuntimeError, "UNKNOWN"):
+                    self.m.quiet(self.real, {"send": True})
+
+    def test_wrong_options_do_not_end_the_server(self):
+        bad, t = self.call("prepare_letter", {"body": "x"})
+        self.assertTrue(bad and "needs --to" in t)
+
+    def test_prerelease_may_not_ask(self):
+        for v, asks in (("2.1.246", True), ("2.1.246-beta.1", False), ("3.0.0-rc", False), ("2.1.245", False)):
+            self.hello(version=v)
+            self.assertEqual(self.c.asks, asks, v)
+
+    def test_wrong_kinds_are_named(self):
+        for args in ({"to": "f@example.com"}, {"to": [1]}, {"all": "yes"}, {"body": 5}):
+            bad, t = self.call("prepare_letter", args)
+            self.assertTrue(bad and next(iter(args)) + " must be" in t, t)
+        self.assertFalse(self.calls)
+
+    def test_ended_while_sending_is_unknown(self):
+        """The real server with a stand-in for osascript that never finishes the send."""
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "osascript")
+            with open(fake, "w") as f:
+                f.write("#!" + sys.executable + "\nimport json, sys, time\nq = json.load(sys.stdin)\nif q.get('send'):\n"
+                        f"    open({os.path.join(d, 'sending')!r}, 'w').close(); time.sleep(30)\n"
+                        f"print(json.dumps({self.held!r}))\n")
+            os.chmod(fake, 0o755)
+            env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], TMPDIR=d)
+            p = subprocess.Popen([sys.executable, os.path.join(LIB, "chat.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+            try:
+                def ask(method, params, wait=True):
+                    p.stdin.write(json.dumps({"id": 1, "method": method, "params": params}) + "\n")
+                    p.stdin.flush()
+                    return json.loads(p.stdout.readline()) if wait else None
+                ask("initialize", {"clientInfo": {"name": "claude-code", "version": "2.1.336"}})
+                p.stdin.write("not json\n")
+                self.assertEqual(ask("ping", {})["error"]["code"], -32700)
+                p.stdout.readline()
+                t = ask("tools/call", {"name": "prepare_letter", "arguments": {"to": ["f@example.com"], "subject": "Hi", "from": "me@example.com",
+                                                                               "body": "Hello"}})["result"]["content"][0]["text"]
+                ask("tools/call", {"name": "send_letter", "arguments": json.loads(t.split("\n", 1)[1])}, wait=False)
+                for _ in range(100):
+                    if os.path.exists(os.path.join(d, "sending")):
+                        break
+                    time.sleep(0.1)
+                p.terminate()
+                out, _ = p.communicate(timeout=10)
+                self.assertIn("UNKNOWN", out)
+                self.assertNotIn("NOT sent", out)
+                self.assertEqual([x for x in os.listdir(d) if x.startswith("aimail-chat-")], [])
+            finally:
+                p.kill()
+
+    def test_temporary_copies_go_away(self):
+        self.prepare()
+        tmp = next(iter(self.c.ready.values()))["tmp"]
+        self.assertTrue(os.path.isdir(tmp))
+        self.c.forget(next(iter(self.c.ready)))
+        self.assertFalse(os.path.exists(tmp))
 
 
 if __name__ == "__main__":

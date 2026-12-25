@@ -42,6 +42,12 @@ def mail(req, timeout=100):
     try:
         # through stdin: the arguments of a process are visible to every user of the Mac, and their length is limited
         r = subprocess.run(["osascript", "-l", "JavaScript", JS], input=json.dumps(req), capture_output=True, text=True, timeout=timeout)
+    except OSError as e:
+        sys.exit(f"aimail: osascript could not be started ({type(e).__name__}); NOT sent")
+    except UnicodeDecodeError:
+        if req.get("send"):
+            unknown("Mail gave no readable answer")
+        sys.exit("aimail: Mail gave no readable answer")
     except subprocess.TimeoutExpired:
         if req.get("send"):
             unknown(f"Mail did not answer in {timeout} s")
@@ -53,9 +59,18 @@ def mail(req, timeout=100):
         if req.get("send"):
             unknown(said)
         sys.exit("aimail: " + said)
-    d = json.loads(r.stdout)
+    try:
+        d = json.loads(r.stdout)
+        if not isinstance(d, dict):
+            raise ValueError
+    except ValueError:
+        if req.get("send"):
+            unknown("Mail gave no readable answer")
+        sys.exit("aimail: Mail gave no readable answer")
     if d.get("error"):
         sys.exit("aimail: " + one(d["error"]))
+    if req.get("send") and (not isinstance(d.get("answer"), str) or d["answer"] == "send" and not isinstance(d.get("sent"), bool)):
+        unknown("Mail gave an incomplete answer")
     return d
 
 
@@ -245,6 +260,31 @@ def doctor():
     return d, "\n".join(out), 0 if all(v for k, v in d.items()) else 1
 
 
+def compose(a, body, tmp):
+    """The request for a draft or a letter from the options; attachments are copied into tmp."""
+    files = [os.path.realpath(os.path.expanduser(f)) for f in a.attach]
+    if not (body or a.forward) or [f for f in files if not os.path.isfile(f)]:
+        sys.exit("aimail: empty body or missing attachment file")
+    if len({same(os.path.basename(f)) for f in files}) < len(files):
+        sys.exit("aimail: two attachments have the same name")
+    if a.reply:
+        if a.to or a.subject or a.forward:
+            sys.exit("aimail: --reply takes recipient and subject from the letter")
+    elif not (a.to and (a.forward or (a.subject and a.sender))):
+        sys.exit("aimail: a new draft needs --to, --subject and --from; a forward needs --to")
+    req = {"action": "draft", "id": a.reply.strip("<>") if a.reply else None, "boxes": js_boxes(a.box) or js_boxes(EVERYWHERE),
+           "to": a.to, "subject": a.subject, "from": a.sender, "body": body, "all": a.all, "attach": files, "send": a.cmd == "send"}
+    if a.reply:
+        req["where"] = where(req["id"])
+        if req["where"] and any("drafts" in (w["role"], w["box"].lower(), *w["roles"]) for w in req["where"]):
+            sys.exit("aimail: this is an unsent draft, there is nothing to reply to")
+    req["attach"] = own_copies(files, tmp)
+    if a.forward:
+        forward(req, a.forward.strip("<>"), tmp)
+    req["files"] = [f"{os.path.basename(f)} ({size(os.path.getsize(f))})" for f in req["attach"]]
+    return req
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="aimail", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--json", action="store_true")
@@ -380,28 +420,8 @@ def main(argv=None):
         if a.body_file:
             with open(a.body_file, encoding="utf-8") as h:
                 body = h.read().rstrip()
-        files = [os.path.realpath(os.path.expanduser(f)) for f in a.attach]
-        if not (body or a.forward) or [f for f in files if not os.path.isfile(f)]:
-            sys.exit("aimail: empty body or missing attachment file")
-        if len({same(os.path.basename(f)) for f in files}) < len(files):
-            sys.exit("aimail: two attachments have the same name")
-        if a.reply:
-            if a.to or a.subject or a.forward:
-                sys.exit("aimail: --reply takes recipient and subject from the letter")
-        elif not (a.to and (a.forward or (a.subject and a.sender))):
-            sys.exit("aimail: a new draft needs --to, --subject and --from; a forward needs --to")
-        req = {"action": "draft", "id": a.reply.strip("<>") if a.reply else None, "boxes": js_boxes(a.box) or everywhere,
-               "to": a.to, "subject": a.subject, "from": a.sender, "body": body, "all": a.all, "attach": files, "send": a.cmd == "send",
-               "confirm": os.path.join(LIB, "confirm.js"), "wait": wait}
-        if a.reply:
-            req["where"] = where(req["id"])
-            if req["where"] and any("drafts" in (w["role"], w["box"].lower(), *w["roles"]) for w in req["where"]):
-                sys.exit("aimail: this is an unsent draft, there is nothing to reply to")
         with tempfile.TemporaryDirectory(prefix="aimail-") as tmp:
-            req["attach"] = own_copies(files, tmp)
-            if a.forward:
-                forward(req, a.forward.strip("<>"), tmp)
-            req["files"] = [f"{os.path.basename(f)} ({size(os.path.getsize(f))})" for f in req["attach"]]
+            req = dict(compose(a, body, tmp), confirm=os.path.join(LIB, "confirm.js"), wait=wait)
             d = mail(req, timeout=100 + wait)
         who = one(f"From {d['from']} to {', '.join(d['to'] + (d.get('cc') or []))}: {d['subject']}")
         if d.get("sent"):

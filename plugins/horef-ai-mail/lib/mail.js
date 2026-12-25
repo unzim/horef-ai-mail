@@ -1,5 +1,6 @@
 // Apple Mail side of aimail (JXA). Reads a JSON request from stdin (arguments of a process are visible to others), prints JSON.
-// A letter leaves only through finish(), after a click on Send in the window of confirm.js.
+// A letter leaves only through finish(): after a click on Send in the window of confirm.js, or, from chat.py, when it is
+// the very letter (expect) that the person allowed in the chat.
 function run() {
   ObjC.import('Foundation');
   const input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
@@ -33,8 +34,30 @@ function run() {
     return out;
   };
   const addrs = list => { try { return list.address() || []; } catch (e) { return []; } };
+  const bare = s => { const m = /<([^<>]+)>\s*$/.exec(s || ''); return (m ? m[1] : s || '').trim(); };
+  const squeeze = s => String(s || '').replace(/\uFFFC/g, '').replace(/[\s\u00a0]+/g, ' ').trim();
+  const who = list => JSON.stringify(list.map(x => String(x).toLowerCase()).sort());
+  // the letter the person allowed in the chat against the one Mail holds; Mail may only wrap lines and spaces differently
+  const differs = (now, e) => {
+    const same = { from: bare(now.from).toLowerCase() === bare(e.from).toLowerCase(), subject: now.subject === e.subject, text: squeeze(now.text) === squeeze(e.text), files: now.count === e.count };
+    for (const k of ['to', 'cc', 'bcc']) same[k] = who(now[k]) === who(e[k]);
+    return Object.keys(same).filter(k => !same[k]);
+  };
+  // exactly the recipients the person saw, whatever Mail put in by itself
+  const address = (o, e) => {
+    for (const [list, kind, want] of [[o.toRecipients, 'ToRecipient', e.to], [o.ccRecipients, 'CcRecipient', e.cc], [o.bccRecipients, 'BccRecipient', e.bcc]]) {
+      if (who(list.address()) === who(want)) continue;
+      for (let k = list.length - 1; k >= 0; k--) M.delete(list[k]);
+      want.forEach(a => list.push(M[kind]({ address: a })));
+    }
+  };
   // the hidden compose object would stay in Mail after the draft is saved
   const done = (o, info) => { delay(1); try { M.close(o, { saving: 'no' }); } catch (e) {} return JSON.stringify(info); };
+  const ask = (info, text) => {
+    const src = $.NSString.stringWithContentsOfFileEncodingError(q.confirm, $.NSUTF8StringEncoding, null).js;
+    const confirmSend = new Function(src + '; return confirmSend;')();
+    return confirmSend(Object.assign({}, info, { text, files: q.files, wait: q.wait }));
+  };
   const finish = (o, text) => {
     // What Mail really holds, not what was asked for. Anything that cannot be read stops the letter: no silent empty list here.
     const held = () => ({
@@ -54,9 +77,8 @@ function run() {
     }
     const info = { from: now.from, to: now.to, cc: now.cc, bcc: now.bcc, subject: now.subject };
     if (!q.send) { o.save(); return done(o, info); }
-    const src = $.NSString.stringWithContentsOfFileEncodingError(q.confirm, $.NSUTF8StringEncoding, null).js;
-    const confirmSend = new Function(src + '; return confirmSend;')();
-    info.answer = confirmSend(Object.assign({}, info, { text: now.text, files: q.files, wait: q.wait }));
+    if (q.expect) { info.differs = differs(now, q.expect); info.answer = info.differs.length ? 'changed' : 'send'; }
+    else info.answer = ask(info, now.text);
     if (info.answer !== 'send') { o.save(); return done(o, info); }
     // the letter may have been changed in Mail while the window was open: only what was shown may leave
     let same = false;
@@ -67,7 +89,8 @@ function run() {
     if (!info.sent) { o.save(); return done(o, info); }
     for (let k = 0; k < 15 && !info.inSent; k++) {
       delay(1);
-      info.inSent = role('sent').some(([, , b]) => { try { return b.messages.whose({ _and: [{ subject: info.subject }, { dateSent: { _greaterThan: start } }] }).length > 0; } catch (e) { return false; } });
+      info.inSent = role('sent').some(([, , b]) => { try { return b.messages.whose({ _and: [{ subject: info.subject }, { dateSent: { _greaterThan: start } }] })()
+        .some(m => who(m.toRecipients.address()) === who(now.to)); } catch (e) { return false; } });
     }
     return JSON.stringify(info);
   };
@@ -125,6 +148,8 @@ function run() {
 
   if (q.action === 'draft' && !q.id) {
     if (!own().includes(q.from.toLowerCase())) return JSON.stringify({ error: 'not an address of Mail: ' + q.from });
+    // look: only says what the letter will be. Mail saves even a hidden, closed letter by itself (seen 2026-12-25), so none is made
+    if (q.look) return JSON.stringify({ from: q.from, to: q.to, cc: [], bcc: [], subject: q.subject, text: q.body, count: q.attach.length });
     const o = M.OutgoingMessage({ subject: q.subject, content: q.body, sender: q.from, visible: false });
     M.outgoingMessages.push(o);
     q.to.forEach(a => o.toRecipients.push(M.Recipient({ address: a })));
@@ -177,9 +202,19 @@ function run() {
     if (!mine.includes(from.toLowerCase())) return JSON.stringify({ error: 'not an address of Mail: ' + from });
     const quote = (m.content() || '').replace(/\uFFFC/g, '').split(/\r\n|\r|\n/).filter(l => l.trim()).map(l => '> ' + l).join('\n');
     const text = q.body + '\n\n' + m.sender() + ', ' + m.dateReceived().toLocaleString() + ':\n' + quote;
+    if (q.look) {
+      const seen = new Set(), fresh = list => list.map(bare).filter(a => { const k = a.toLowerCase(), ok = a && !seen.has(k); seen.add(k); return ok; });
+      const others = list => list.filter(a => !mine.includes(bare(a).toLowerCase()));
+      const back = [m.replyTo() || m.sender()], to0 = m.toRecipients.address(), cc0 = m.ccRecipients.address();
+      // an answer to a letter of one's own goes on to the people it was written to
+      const to = fresh(others(back).length || !others(to0).length ? back : others(to0));
+      const more = q.all ? fresh(others(to0)) : [], cc = q.all ? fresh(others(cc0)) : [], s = m.subject() || '';
+      return JSON.stringify({ from, to: to.concat(more), cc, bcc: [], subject: /^re:/i.test(s) ? s : 'Re: ' + s, text, count: q.attach.length });
+    }
     const r = M.reply(m, { openingWindow: false, replyToAll: !!q.all });
     r.sender = from;
     r.content = text;
+    if (q.expect) { r.subject = q.expect.subject; address(r, q.expect); }
     q.attach.forEach(p => r.content.attachments.push(M.Attachment({ fileName: Path(p) })));
     if (q.attach.length) delay(2);
     return finish(r, text);
