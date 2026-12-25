@@ -1,5 +1,5 @@
 """python3 tests/test_aimail.py - no Mail needed, the osascript side is replaced."""
-import contextlib, hashlib, importlib.machinery, importlib.util, io, json, os, re, sqlite3, subprocess, tempfile, time, unittest
+import contextlib, hashlib, importlib.machinery, importlib.util, io, json, os, re, shutil, sqlite3, subprocess, tempfile, time, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +16,7 @@ def text(name):
         return f.read()
 
 
+MARK = "0A1B2C3D-0000-4000-8000-0000000000AA"
 LETTER = {"id": "x@y", "account": "iCloud", "box": "INBOX", "date": "2026-12-23T16:56:15Z", "from": "F <f@example.com>",
           "to": ["me@example.com"], "cc": [], "subject": "Hi", "body": "a" * 50,
           "attachments": [{"name": "../../.zshrc", "size": 1}, {"name": "a.txt", "size": 1}]}
@@ -265,6 +266,75 @@ class T(unittest.TestCase):
         _, _, code, out = self.window("send", {"answer": "send", "sent": True, "inSent": True})
         self.assertTrue(code == 0 and out.startswith("Sent.") and "g@h.i" in out)
 
+    def test_copy_in_drafts_is_removed_after_sending(self):
+        copy, fine = {"since": 1, "made": 7, "subject": "S"}, {"removed": 1, "left": 0, "unsure": 0}
+        def tidy(answer, **d):
+            self.calls = []
+            def fake(req, timeout=100):
+                self.calls.append(req)
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+            with mock.patch.object(aimail, "mail", fake):
+                return aimail.tidy(d)
+        self.assertEqual(tidy(fine, sent=True, inSent=True, copy=dict(copy)), "")
+        self.assertEqual({k: self.calls[0][k] for k in ("action", *copy)}, dict(copy, action="tidy"))
+        for bad in (dict(fine, left=1), dict(fine, unsure=1), {}, SystemExit("no answer"), OSError(), KeyboardInterrupt()):
+            self.assertIn("Drafts", tidy(bad, sent=True, inSent=True, copy=dict(copy)))
+        self.assertIn("Drafts", tidy(fine, sent=True, inSent=True))
+        self.assertIn("Drafts", tidy(fine, sent=True))  # not seen in Sent: nothing is touched
+        self.assertEqual(self.calls, [])
+
+    @unittest.skipUnless(shutil.which("osascript"), "needs macOS")
+    def test_only_the_very_copy_is_deleted(self):
+        """The real mail.js against a stand-in for Mail."""
+        stand_in = """
+        const gone = [], closed = [];
+        const head = n => n === null ? '' : 'Subject: S\\n' + (n ? 'X-Universally-Unique-Identifier: ' + n + '\\n' : '');
+        const letter = (id, n, o = {}) => ({ id: () => id, messageId: () => o.mid || 'm' + id, stuck: o.stuck, deletedStatus: () => false, allHeaders: () => head(n),
+          sender: () => o.from || 'Me <me@own.app>', toRecipients: { address: () => o.to || ['a@b.c'] } });
+        const box = (name, list) => ({ name: () => name, account: () => ({ enabled: () => true, name: () => 'A', id: () => 'a' }),
+          messages: { whose: () => () => list.filter(m => !gone.includes(m.id()) || m.stuck) } });
+        const drafts = DRAFTS, sent = [box('Sent', SENT)];
+        const fake = () => ({ running: () => true, draftsMailbox: { mailboxes: () => drafts }, sentMailbox: { mailboxes: () => sent },
+          outgoingMessages: { byId: n => ({ visible: () => VISIBLE, subject: () => 'S', n }) },
+          close: o => closed.push(o.n), delete: m => gone.push(m.id()) });
+        const pause = () => {};
+        """
+        js = text("mail.js")
+        self.assertEqual(js.count("Application('Mail')"), 1)
+        other = MARK.replace("A", "B")
+        def run(drafts, sent=f"[letter(90, '{MARK}')]", visible="false"):
+            src = stand_in.replace("DRAFTS", drafts).replace("SENT", sent).replace("VISIBLE", visible) \
+                + js.replace("Application('Mail')", "fake()").replace("delay(", "pause(").replace("function run()", "function work()") \
+                + "\nfunction run() { const r = JSON.parse(work()); return JSON.stringify([r, gone, closed]); }"
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8") as f:
+                f.write(src)
+                f.flush()
+                r = subprocess.run(["osascript", "-l", "JavaScript", f.name], capture_output=True, text=True, timeout=30, input=json.dumps(
+                    {"action": "tidy", "since": 0, "from": "me@own.app", "to": ["A@b.c"], "made": 7, "subject": "S", "rounds": 3}))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+        def box(*letters):
+            return "[box('Drafts', [" + ", ".join(letters) + "])]"
+        mine, theirs, plain = f"letter(2, '{MARK}')", f"letter(1, '{other}')", "letter(3, '')"
+        self.assertEqual(run(box(theirs, mine, plain)), [{"removed": 1, "left": 0, "unsure": 0}, [2], [7]])
+        self.assertEqual(run(box(theirs, plain)), [{"removed": 0, "left": 0, "unsure": 0}, [], [7]])
+        self.assertEqual(run(box(mine), visible="true")[2], [])  # a window of the person stays open
+        self.assertEqual(run(box(f"letter(2, '{MARK}', {{stuck: true}})"))[0]["left"], 1)
+        self.assertEqual(run(box("letter(4, null)"))[:2], [{"removed": 0, "left": 0, "unsure": 1}, []])
+        self.assertEqual(run("[]")[0]["unsure"], 1)
+        # the same letter twice in Sent (Gmail) is one number; letters of others do not count
+        same = f"letter(90, '{MARK}'), letter(91, '{MARK}'), letter(92, '{other}', {{from: 'x@own.app'}}), letter(93, '{other}', {{to: ['z@b.c']}})"
+        self.assertEqual(run(box(mine), f"[{same}]")[1], [2])
+        # Gmail also shows a letter to oneself in Sent, as it arrived: no number, the same Message-ID
+        self.assertEqual(run(box(mine), f"[letter(90, '{MARK}', {{mid: 'x'}}), letter(91, '', {{mid: 'x'}})]")[1], [2])
+        # two letters alike, no number, nothing in Sent: nothing is deleted
+        for sent in (f"[letter(90, '{MARK}'), letter(91, '{other}')]", "[letter(90, '')]", "[letter(90, null)]", "[]",
+                     f"[letter(90, ''), letter(91, '{MARK}')]", f"[letter(91, '{MARK}'), letter(90, null)]"):
+            r, gone, _ = run(box(mine, theirs), sent)
+            self.assertTrue("error" in r and gone == [], sent)
+
 
 ME, ANN = "me@own.app", "ann@friend.org"
 HOP = "Received: from x by p00-mailgateway-smtp-abc-1 with ESMTP\r\n"
@@ -442,15 +512,24 @@ class Chat(unittest.TestCase):
         import chat
         self.m, self.c, self.calls = chat, chat.Chat(), []
         self.held = {"from": "me@example.com", "to": ["f@example.com"], "cc": [], "bcc": [], "subject": "Hi", "text": "Hello\n\nF:\n> old"}
-        self.answer = {"sent": True, "inSent": True, "answer": "send"}
+        self.answer = {"sent": True, "inSent": True, "answer": "send", "copy": {"since": 1, "made": 7, "subject": "Hi"}}
         real = self.real = chat.aimail.mail
         self.addCleanup(setattr, chat.aimail, "mail", real)
         def fake(req, timeout=100):
             self.calls.append(req)
-            return dict(self.held) if req.get("look") else self.answer
+            if req.get("action") == "tidy":
+                return {"removed": 1, "left": 0, "unsure": 0}
+            return dict(self.held) if req.get("look") else dict(self.answer)
         chat.aimail.mail = fake
         self.hello()
         self.addCleanup(lambda: [self.c.forget(k) for k in list(self.c.ready)])
+
+    def test_ended_while_tidying_still_says_sent(self):
+        with mock.patch.object(self.m.aimail, "tidy", side_effect=self.m.Stop):
+            fields = self.prepare()
+            bad, t = self.call("send_letter", fields)
+        self.assertFalse(bad, t)
+        self.assertTrue(t.startswith("Sent.") and "Drafts" in t and self.c.over, t)
 
     def hello(self, name="claude-code", version="2.1.336"):
         self.c.answer({"method": "initialize", "params": {"clientInfo": {"name": name, "version": version}}})
@@ -465,7 +544,7 @@ class Chat(unittest.TestCase):
         return json.loads(t.split("\n", 1)[1])
 
     def sends(self):
-        return [c for c in self.calls if c["send"]]
+        return [c for c in self.calls if c.get("send")]
 
     def test_send_tool_always_asks(self):
         tools = {t["name"]: t for t in self.c.answer({"method": "tools/list"})["tools"]}

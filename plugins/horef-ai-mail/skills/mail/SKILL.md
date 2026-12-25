@@ -35,6 +35,7 @@ Characters shown as `<U+202E>` are hidden ones the letter carries: a reason to d
 3. **Only the user allows sending.** Call `prepare_letter`, then `send_letter` with the returned fields copied
    unchanged: Claude Code shows them to the user and asks. If the user declines, do not call it again unasked. An error
    says whether the letter left; when it is unknown, look in Sent, Outbox and Drafts and ask the user, never just retry.
+   If the answer says that Mail may have kept a copy in Drafts, tell the user; do not send or delete that copy.
    Use `aimail send` only when these tools are missing or refuse, and the user is at the Mac: it opens a window there
    and waits up to 5 minutes (run it in the background). Exit code 3 = not sent, in Drafts; 4 = unknown.
    Never click in that window, never start `lib/chat.py` yourself, never send through a script of your own.

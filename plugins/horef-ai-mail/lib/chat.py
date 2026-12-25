@@ -8,7 +8,7 @@ import argparse, contextlib, importlib.machinery, importlib.util, io, json, os, 
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 ASKS_SINCE = (2, 1, 246)  # older versions may not ask on every call
 KEEP = 1800  # seconds a prepared letter can still be sent
 # the request in the chat shows these as they are, so a letter that carries them goes only through the window, which names them
@@ -112,7 +112,7 @@ def key(fields):
 
 class Chat:
     def __init__(self):
-        self.asks, self.ready = False, {}
+        self.asks, self.ready, self.over = False, {}, False
 
     def forget(self, k):
         p = self.ready.pop(k, None)
@@ -165,7 +165,12 @@ class Chat:
         if not d.get("sent"):
             what = ", ".join(d.get("differs") or [])
             raise RuntimeError({"changed": f"Mail built a different letter than the one shown{' (' + what + ')' if what else ''}. "}.get(d.get("answer"), "Mail refused to send. ") + "NOT sent, it is in Drafts")
-        return "Sent." if d.get("inSent") else "Given to Mail, not seen in Sent yet: check Outbox. Do not send it again."
+        said = "Sent." if d.get("inSent") else "Given to Mail, not seen in Sent yet: check Outbox. Do not send it again."
+        try:
+            return said + aimail.tidy(d)
+        except Stop:  # the letter has left: say so, then end
+            self.over = True
+            return said + " Mail may have kept a copy in Drafts: delete it there, do not send it."
 
     def answer(self, m):
         method, p = m.get("method"), m.get("params")
@@ -235,6 +240,8 @@ def main():
                 print(f"aimail: {type(e).__name__}", file=sys.stderr)
             out = {"jsonrpc": "2.0", "id": m["id"], **({"result": r} if r is not None else {"error": {"code": -32601, "message": "unknown method or tool"}})}
             say(out)
+            if chat.over:
+                break
     except Stop:
         pass
     finally:

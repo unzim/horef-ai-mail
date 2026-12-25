@@ -59,7 +59,10 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
   Drafts. Nothing is created in Mail before you answer. There is no option to skip the window.
 - **Attachments are checked too.** They are copied and their SHA-256 is taken before you are asked. If a copy is different
   when Mail reads it, or was touched in between, the letter is not sent.
-- **No deleting, no moving, no bulk mail.** There are no commands for it.
+- **No deleting, no moving, no bulk mail.** There are no commands for it. One exception: some seconds after
+  sending, Mail can save the sent letter into Drafts once more. For about 20 seconds aimail looks for that copy and has Mail
+  delete it, as Mail deletes any draft (normally into Trash). It touches only a draft with the same subject and the same
+  internal number as the letter in Sent. If it cannot tell which letter in Sent is the one just sent, it deletes nothing and says that a copy may be in Drafts.
 - **aimail has no server and sends no statistics.** It reads Mail's files on your Mac (read-only) and asks Mail for
   the rest. What your AI agent reads goes to that agent's provider, like everything else in the conversation.
 - **What it keeps on your Mac:** the names and addresses of your mailboxes and which of them is Drafts, Sent, Junk or Trash

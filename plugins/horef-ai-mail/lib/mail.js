@@ -113,6 +113,8 @@ function run() {
     info.answer = info.differs.length ? 'changed' : 'send';
     if (info.answer !== 'send') { o.save(); return done(o, info); }
     const start = new Date(Date.now() - 5000);
+    let made = null;
+    try { made = o.id(); } catch (e) {}
     info.sent = o.send();
     if (!info.sent) { o.save(); return done(o, info); }
     for (let k = 0; k < 15 && !info.inSent; k++) {
@@ -120,6 +122,7 @@ function run() {
       info.inSent = role('sent').some(([, , b]) => { try { return b.messages.whose({ _and: [{ subject: info.subject }, { dateSent: { _greaterThan: start } }] })()
         .some(m => who(m.toRecipients.address()) === who(now.to)); } catch (e) { return false; } });
     }
+    if (info.inSent) info.copy = { made, since: start.getTime(), from: info.from, to: info.to, subject: info.subject };
     return JSON.stringify(info);
   };
   const find = id => {
@@ -142,6 +145,47 @@ function run() {
     const out = {};
     for (const k in PLACES) out[k] = role(k).map(x => [x[3], x[1]]);
     return JSON.stringify({ roles: out });
+  }
+
+  // Some seconds after sending, Mail saves the hidden letter into Drafts once more (seen 2026-12-25), and it could be sent
+  // again by mistake. Only for a letter already seen in Sent, and apart from sending, so that nothing here can hide that it
+  // left. The sent letter and the copies Mail saved of it carry the same number; unless every letter in Sent that
+  // could be it was read and has one and the same number, nothing is deleted. A letter to oneself is in Sent of a second
+  // account as well, as it arrived, without the number (Gmail, seen 2026-12-25): the same Message-ID, so the same letter
+  if (q.action === 'tidy') {
+    const numberOf = m => { const h = m.allHeaders(); if (!h) throw new Error('no headers'); const x = /^X-Universally-Unique-Identifier:[ \t]*([0-9A-F-]{36})[ \t]*$/im.exec(h); return x ? x[1].toUpperCase() : ''; };
+    try {
+      const o = M.outgoingMessages.byId(q.made);
+      if (Number.isInteger(q.made) && !o.visible() && o.subject() === q.subject) M.close(o, { saving: 'no' });
+    } catch (e) {}  // already gone
+    let numbers = [];
+    for (let k = 0; k < 6 && !numbers.length; k++) {
+      if (k) delay(1);
+      const got = new Set(), without = new Set(), known = new Set();
+      let whole = true;
+      role('sent').forEach(([, , b]) => { try { b.messages.whose({ _and: [{ subject: q.subject }, { dateSent: { _greaterThan: new Date(q.since) } }] })().forEach(m => {
+        if (who(m.toRecipients.address()) !== who(q.to) || bare(m.sender()).toLowerCase() !== bare(q.from).toLowerCase()) return;
+        const n = numberOf(m), id = m.messageId();
+        if (n) { got.add(n); known.add(id); } else without.add(id);
+      }); } catch (e) { whole = false; } });
+      numbers = whole && [...without].every(id => id && known.has(id)) ? [...got] : [];
+    }
+    if (numbers.length !== 1) return JSON.stringify({ error: 'the number of the sent letter is not certain' });
+    const seen = {}, out = { removed: 0, left: 0, unsure: 0 };
+    for (let k = 0, end = q.rounds; k < end; k++) {
+      if (k) delay(2);
+      out.left = out.unsure = 0;
+      const boxes = role('drafts');
+      if (!boxes.length) out.unsure++;
+      boxes.forEach(([, , b], i) => { try { b.messages.whose({ subject: q.subject })().forEach(m => { try {
+        if (m.deletedStatus() || numberOf(m) !== numbers[0]) return;
+        const key = i + ' ' + m.id();
+        M.delete(m);
+        if (seen[key]) out.left++;  // still there after an earlier attempt
+        else { seen[key] = true; out.removed++; end = Math.max(end, k + 3); }
+      } catch (e) { out.unsure++; } }); } catch (e) { out.unsure++; } });
+    }
+    return JSON.stringify(out);
   }
 
   if (q.action === 'refresh') { M.checkForNewMail(); return JSON.stringify({ asked: true }); }
