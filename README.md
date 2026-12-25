@@ -54,10 +54,11 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
   wherever you answer Claude Code's questions, so you need not see the Mac's screen. Needs Claude Code 2.1.246 or newer.
   If the letter in Mail comes out different from the one you saw (more than spaces and line breaks), it is not sent and
   stays in Drafts. A letter with hidden characters goes only through the window.
-- **`aimail send` asks in a window on the Mac.** It shows sender, recipients, subject, files and the full text as Mail
-  holds them, and makes hidden characters visible (direction marks in the text stay as they are). Return, Escape, "Keep as Draft" or no answer keep the letter in
-  Drafts. If the letter changes in Mail while the window is open, it is not sent; for attachments only their number
-  is compared. There is no option to skip the window.
+- **`aimail send` asks in a window on the Mac.** It shows sender, recipients, subject, files and the full text,
+  and makes hidden characters visible (direction marks in the text stay as they are). Return, Escape, "Keep as Draft" or no answer keep the letter in
+  Drafts. Nothing is created in Mail before you answer. There is no option to skip the window.
+- **Attachments are checked too.** They are copied and their SHA-256 is taken before you are asked. If a copy is different
+  when Mail reads it, the letter is not sent.
 - **No deleting, no moving, no bulk mail.** There are no commands for it.
 - **aimail has no server and sends no statistics.** It reads Mail's files on your Mac (read-only) and asks Mail for
   the rest. What your AI agent reads goes to that agent's provider, like everything else in the conversation.
@@ -65,7 +66,7 @@ The rules for the agent are in [SKILL.md](plugins/horef-ai-mail/skills/mail/SKIL
   (`~/Library/Caches/aimail`). Attachments are copied to a temporary folder while a letter is prepared and removed after,
   or within 30 minutes if a letter waits for your answer in the chat.
 - **What it cannot do:** both questions protect letters sent with this plugin. An agent that is allowed to run any
-  command could write its own script for Mail, or change the letter in Mail while the window is open. The question in the chat is
+  command could write its own script for Mail and send without asking. The question in the chat is
   Claude Code's own: a program built on Claude Code can answer it for you, so use the plugin only in a Claude Code you
   talk to yourself. Keep your agent's permission prompts on. A letter can also try to give the agent orders; the skill
   tells it not to follow them, and that is a rule, not a lock.

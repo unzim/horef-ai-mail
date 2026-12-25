@@ -1,6 +1,6 @@
 // The question aimail asks before a letter leaves the Mac. Used by mail.js; alone it is a preview that sends nothing:
 //   osascript -l JavaScript confirm.js '{"from":"a@b.c","to":["d@e.f"],"subject":"S","text":"T","files":[],"wait":60}'
-// Answers 'send' only for a click on Send; Return, Escape and no answer keep the draft.
+// Answers 'send' only for a click on Send; Return, Escape and no answer keep it as a draft.
 function confirmSend(i) {
   ObjC.import('Cocoa');
   // Characters that hide or reorder text are shown by their number: the person must see what really leaves.
@@ -22,7 +22,7 @@ function confirmSend(i) {
   // The summary does not scroll. A long row gives only its count there; the whole row then opens the text that scrolls.
   const long = r => r[1].length > 4 || r[1].join(', ').length > 240;
   a.informativeText = rows.map(r => r[0] + ': ' + (!long(r) ? r[1].join(', ') : r[1].length > 1 ? r[1].length + ' in all, listed below' : 'long, shown below')).join('\n')
-    + '\n\nPrepared by an AI assistant. Without an answer in ' + Math.ceil(i.wait / 60) + ' min it stays a draft.';
+    + '\n\nPrepared by an AI assistant. Without an answer in ' + Math.ceil(i.wait / 60) + ' min it is saved as a draft.';
   a.icon = $.NSWorkspace.sharedWorkspace.iconForFile('/System/Applications/Mail.app');
   const box = $.NSTextView.scrollableTextView;
   box.setFrame($.NSMakeRect(0, 0, 460, 240));

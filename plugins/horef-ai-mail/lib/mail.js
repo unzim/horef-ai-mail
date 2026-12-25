@@ -1,6 +1,6 @@
 // Apple Mail side of aimail (JXA). Reads a JSON request from stdin (arguments of a process are visible to others), prints JSON.
-// A letter leaves only through finish(): after a click on Send in the window of confirm.js, or, from chat.py, when it is
-// the very letter (expect) that the person allowed in the chat.
+// A letter leaves only through finish(), and only when it is the very letter (expect) that the person allowed: in the chat
+// (chat.py) or with a click on Send in the window of confirm.js. Until then nothing exists in Mail that could be changed.
 function run() {
   ObjC.import('Foundation');
   const input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
@@ -35,9 +35,9 @@ function run() {
   };
   const addrs = list => { try { return list.address() || []; } catch (e) { return []; } };
   const bare = s => { const m = /<([^<>]+)>\s*$/.exec(s || ''); return (m ? m[1] : s || '').trim(); };
-  const squeeze = s => String(s || '').replace(/\uFFFC/g, '').replace(/[\s\u00a0]+/g, ' ').trim();
+  const squeeze = s => String(s || '').replace(/\uFFFC/g, '').replace(/[\s\u00a0\u200b]+/g, ' ').trim();
   const who = list => JSON.stringify(list.map(x => String(x).toLowerCase()).sort());
-  // the letter the person allowed in the chat against the one Mail holds; Mail may only wrap lines and spaces differently
+  // the letter the person allowed against the one Mail holds; Mail may only wrap lines and spaces differently
   const differs = (now, e) => {
     const same = { from: bare(now.from).toLowerCase() === bare(e.from).toLowerCase(), subject: now.subject === e.subject, text: squeeze(now.text) === squeeze(e.text), files: now.count === e.count };
     for (const k of ['to', 'cc', 'bcc']) same[k] = who(now[k]) === who(e[k]);
@@ -53,10 +53,28 @@ function run() {
   };
   // the hidden compose object would stay in Mail after the draft is saved
   const done = (o, info) => { delay(1); try { M.close(o, { saving: 'no' }); } catch (e) {} return JSON.stringify(info); };
-  const ask = (info, text) => {
-    const src = $.NSString.stringWithContentsOfFileEncodingError(q.confirm, $.NSUTF8StringEncoding, null).js;
-    const confirmSend = new Function(src + '; return confirmSend;')();
-    return confirmSend(Object.assign({}, info, { text, files: q.files, wait: q.wait }));
+  // look: only says what the letter will be, and with q.confirm asks about it in the window. Mail saves even a hidden, closed
+  // letter by itself (seen 2026-12-25), so none is made before the answer
+  const plan = p => {
+    if (q.confirm) {
+      const src = $.NSString.stringWithContentsOfFileEncodingError(q.confirm, $.NSUTF8StringEncoding, null).js;
+      const confirmSend = new Function(src + '; return confirmSend;')();
+      p.answer = confirmSend(Object.assign({}, p, { files: q.files, wait: q.wait }));
+    }
+    return JSON.stringify(p);
+  };
+  // Mail reads a file when it is attached (seen 2026-12-25) and tells nothing about it afterwards, so the copies are compared
+  // with their SHA-256 from before the question, both before and after Mail reads them
+  const shell = Application.currentApplication();
+  shell.includeStandardAdditions = true;
+  const intact = () => {
+    if (!Array.isArray(q.prints) || q.prints.length !== q.attach.length) return false;
+    try { return q.attach.every((p, i) => shell.doShellScript("/usr/bin/shasum -a 256 < '" + p.replace(/'/g, "'\\''") + "'").split(' ')[0] === q.prints[i]); }
+    catch (e) { return false; }
+  };
+  const attach = o => {
+    q.attach.forEach(p => o.content.attachments.push(M.Attachment({ fileName: Path(p) })));
+    if (q.attach.length) delay(2);
   };
   const finish = (o, text) => {
     // What Mail really holds, not what was asked for. Anything that cannot be read stops the letter: no silent empty list here.
@@ -77,13 +95,12 @@ function run() {
     }
     const info = { from: now.from, to: now.to, cc: now.cc, bcc: now.bcc, subject: now.subject };
     if (!q.send) { o.save(); return done(o, info); }
-    if (q.expect) { info.differs = differs(now, q.expect); info.answer = info.differs.length ? 'changed' : 'send'; }
-    else info.answer = ask(info, now.text);
+    info.differs = differs(now, q.expect);
+    if (!intact()) info.differs.push('files');
+    // the last look: only what was shown may leave
+    try { if (JSON.stringify(held()) !== JSON.stringify(now)) info.differs.push('letter'); } catch (e) { info.differs.push('letter'); }
+    info.answer = info.differs.length ? 'changed' : 'send';
     if (info.answer !== 'send') { o.save(); return done(o, info); }
-    // the letter may have been changed in Mail while the window was open: only what was shown may leave
-    let same = false;
-    try { same = JSON.stringify(held()) === JSON.stringify(now); } catch (e) {}
-    if (!same) { info.answer = 'changed'; o.save(); return done(o, info); }
     const start = new Date(Date.now() - 5000);
     info.sent = o.send();
     if (!info.sent) { o.save(); return done(o, info); }
@@ -146,15 +163,17 @@ function run() {
     return JSON.stringify({ total, rows, errors });
   }
 
+  if (q.action === 'draft' && !q.look) {
+    if (q.send && !q.expect) return JSON.stringify({ error: 'nobody was asked about this letter; NOT sent' });
+    if (!intact()) return JSON.stringify({ error: 'an attachment changed after it was prepared; NOT sent, nothing was made in Mail' });
+  }
   if (q.action === 'draft' && !q.id) {
     if (!own().includes(q.from.toLowerCase())) return JSON.stringify({ error: 'not an address of Mail: ' + q.from });
-    // look: only says what the letter will be. Mail saves even a hidden, closed letter by itself (seen 2026-12-25), so none is made
-    if (q.look) return JSON.stringify({ from: q.from, to: q.to, cc: [], bcc: [], subject: q.subject, text: q.body, count: q.attach.length });
+    if (q.look) return plan({ from: q.from, to: q.to, cc: [], bcc: [], subject: q.subject, text: q.body, count: q.attach.length });
     const o = M.OutgoingMessage({ subject: q.subject, content: q.body, sender: q.from, visible: false });
     M.outgoingMessages.push(o);
     q.to.forEach(a => o.toRecipients.push(M.Recipient({ address: a })));
-    q.attach.forEach(p => o.content.attachments.push(M.Attachment({ fileName: Path(p) })));
-    if (q.attach.length) delay(2);
+    attach(o);
     return finish(o, q.body);
   }
 
@@ -209,14 +228,13 @@ function run() {
       // an answer to a letter of one's own goes on to the people it was written to
       const to = fresh(others(back).length || !others(to0).length ? back : others(to0));
       const more = q.all ? fresh(others(to0)) : [], cc = q.all ? fresh(others(cc0)) : [], s = m.subject() || '';
-      return JSON.stringify({ from, to: to.concat(more), cc, bcc: [], subject: /^re:/i.test(s) ? s : 'Re: ' + s, text, count: q.attach.length });
+      return plan({ from, to: to.concat(more), cc, bcc: [], subject: /^re:/i.test(s) ? s : 'Re: ' + s, text, count: q.attach.length });
     }
     const r = M.reply(m, { openingWindow: false, replyToAll: !!q.all });
     r.sender = from;
     r.content = text;
     if (q.expect) { r.subject = q.expect.subject; address(r, q.expect); }
-    q.attach.forEach(p => r.content.attachments.push(M.Attachment({ fileName: Path(p) })));
-    if (q.attach.length) delay(2);
+    attach(r);
     return finish(r, text);
   }
   return JSON.stringify({ error: 'unknown action' });

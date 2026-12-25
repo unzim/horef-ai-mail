@@ -1,5 +1,5 @@
 """python3 tests/test_aimail.py - no Mail needed, the osascript side is replaced."""
-import contextlib, importlib.machinery, importlib.util, io, json, os, re, sqlite3, subprocess, tempfile, time, unittest
+import contextlib, hashlib, importlib.machinery, importlib.util, io, json, os, re, sqlite3, subprocess, tempfile, time, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -197,6 +197,11 @@ class T(unittest.TestCase):
         js = text("mail.js")
         self.assertEqual(len(re.findall(r"\.send\s*\(|\[['\"]send", js)), 1)
         self.assertLess(js.index("if (info.answer !== 'send') { o.save(); return"), js.index("o.send()"))
+        # nobody asked, or a changed file: stop before anything exists in Mail; the files once more after Mail has read them
+        made = js.index("M.OutgoingMessage(")
+        self.assertLess(js.index("if (q.send && !q.expect)"), made)
+        self.assertLess(js.index("if (!intact()) return"), made)
+        self.assertLess(js.index("if (!intact()) info.differs.push('files')"), js.index("o.send()"))
         win = text("confirm.js")
         self.assertIn("r === 1001 ? 'send'", win)
         self.assertIn("send.keyEquivalent = ''", win)
@@ -204,22 +209,60 @@ class T(unittest.TestCase):
     def test_draft_never_asks_to_send(self):
         d = {"from": "a@b.c", "to": ["d@e.f"], "cc": [], "subject": "S"}
         self.assertIn("NOT sent", self.run_cli("draft", "--reply", "x", "--body-file", self.body(), answer=d))
+        self.assertEqual(len(self.calls), 1)
         self.assertFalse(self.calls[0]["send"])
 
+    def window(self, answer, result, *more):
+        """The first call only asks, the second makes the letter."""
+        calls, plan = [], {"from": "a@b.c", "to": ["d@e.f"], "cc": ["g@h.i"], "subject": "S", "text": "T", "count": 0}
+        def fake(req, timeout=100):
+            calls.append(req)
+            return dict(plan, answer=answer) if req.get("look") else {**plan, **result}
+        aimail.mail = fake
+        out, code = io.StringIO(), 0
+        with contextlib.redirect_stdout(out):
+            try:
+                aimail.main(["send", "--reply", "x", "--body-file", self.body(), *more])
+            except SystemExit as e:
+                code = e.code
+        return calls, plan, code, out.getvalue()
+
+    def test_window_comes_before_the_letter(self):
+        (ask, made), plan, code, _ = self.window("send", {"answer": "send", "sent": True})
+        self.assertEqual((ask["send"], ask["look"], code), (False, True, 0))
+        self.assertTrue(ask["confirm"].endswith("confirm.js"))
+        self.assertEqual((made["send"], made.get("look"), made["expect"]), (True, None, plan))
+        for no in ("draft", "timeout", None, "Send"):
+            (_, made), _, code, out = self.window(no, {})
+            self.assertEqual((made["send"], code), (False, 3))
+            self.assertIn("NOT sent", out)
+
+    def test_a_changed_copy_is_noticed(self):
+        f = self.body("first")
+        self.addCleanup(setattr, aimail, "mail", aimail.mail)
+        seen = []
+        def fake(req, timeout=100):
+            seen.append((req["prints"], aimail.prints(req["attach"])))
+            with open(req["attach"][0], "w") as h:
+                h.write("other")
+            return {"from": "a@b.c", "to": ["d@e.f"], "cc": [], "subject": "S", "answer": "send", "sent": False}
+        aimail.mail = fake
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            aimail.main(["send", "--reply", "x", "--body-file", self.body(), "--attach", f])
+        self.assertEqual(seen[0][0], [hashlib.sha256(b"first").hexdigest()])
+        self.assertEqual(seen[0][0], seen[0][1])
+        self.assertEqual(seen[1][0], seen[0][0])
+        self.assertNotEqual(seen[1][0], seen[1][1])
+
     def test_send_reports_what_happened(self):
-        d = {"from": "a@b.c", "to": ["d@e.f"], "cc": ["g@h.i"], "subject": "S"}
-        args = ("send", "--reply", "x", "--body-file", self.body())
-        for extra, word in (({"answer": "draft"}, "kept it"), ({"answer": "timeout"}, "Nobody"), ({"answer": "changed"}, "changed"),
-                            ({"answer": "send", "sent": False}, "refused")):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
-                aimail.mail = lambda req, timeout=100: {**d, **extra}
-                aimail.main(list(args))
-            self.assertEqual(e.exception.code, 3)
-            self.assertIn(word, out.getvalue())
-            self.assertIn("NOT sent", out.getvalue())
-        out = self.run_cli(*args, answer={**d, "answer": "send", "sent": True, "inSent": True})
-        self.assertTrue(out.startswith("Sent.") and "g@h.i" in out)
+        for asked, result, word in (("draft", {}, "kept it"), ("timeout", {}, "Nobody"), ("send", {"answer": "changed"}, "different letter"),
+                                    ("send", {"answer": "send", "sent": False}, "refused")):
+            _, _, code, out = self.window(asked, result)
+            self.assertEqual(code, 3)
+            self.assertIn(word, out)
+            self.assertIn("NOT sent", out)
+        _, _, code, out = self.window("send", {"answer": "send", "sent": True, "inSent": True})
+        self.assertTrue(code == 0 and out.startswith("Sent.") and "g@h.i" in out)
 
 
 ME, ANN = "me@own.app", "ann@friend.org"
